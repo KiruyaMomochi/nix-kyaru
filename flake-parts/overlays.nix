@@ -59,6 +59,14 @@ in
                 kfinal.plasma-wayland-protocols
               ];
             });
+            # KWin fires TextInputV3Interface::enableRequested() on every commit
+            # while enabled instead of only when the client sent another enable,
+            # making dismissed virtual keyboards pop back up on resize or scroll.
+            kwin = kprev.kwin.overrideAttrs (old: {
+              patches = (old.patches or [ ]) ++ [
+                ../packages/kwin-textinput-v3-reenable.patch
+              ];
+            });
           }
         );
         # cockroachdb/swiss in otelcol-contrib 0.155.0 uses runtime linknames removed in Go 1.27.

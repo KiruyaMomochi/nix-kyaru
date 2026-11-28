@@ -10,13 +10,11 @@
 // A key on a physical keyboard switches back.
 
 #include <fcntl.h>
-#include <linux/input.h>
 #include <linux/uinput.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <cctype>
-#include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -364,235 +362,6 @@ private:
     int fd_ = -1;
 };
 
-// Watches the direct touchscreen (only while the keyboard is hidden on a
-// focused field) to tell a tap apart from a scroll or a window-resize echo.
-// KWin emits adoptInputMethodContext -> surrounding_text on every text-input-v3
-// v1 commit while enabled, so protocol events alone cannot tell them apart.
-class TouchTap {
-public:
-    void setWakeCallback(std::function<void()> cb) { onWake_ = std::move(cb); }
-
-    void setWatching(fcitx::EventLoop &loop, bool watch) {
-        if (watch == watching_) {
-            return;
-        }
-        watching_ = watch;
-        resetGesture();
-        if (!watch) {
-            if (io_) {
-                io_->setEnabled(false);
-            }
-            return;
-        }
-        if (fd_ < 0) {
-            openDevice(loop);
-        }
-        if (fd_ >= 0) {
-            drain();
-            io_->setEnabled(true);
-        }
-    }
-
-    void resetGesture() {
-        down_ = false;
-        hasX_ = hasY_ = false;
-        slid_ = false;
-        multiSlot_ = false;
-        pendingWake_ = false;
-        lastTapAt_ = 0;
-    }
-
-    bool shouldWake(uint64_t hiddenAt) {
-        const uint64_t t = fcitx::now(CLOCK_MONOTONIC);
-        if (fd_ < 0) {
-            // No accessible touchscreen node: ignore the immediate resize echo
-            // from unmapping our own panel, allow later updates through.
-            return t - hiddenAt > 250000;
-        }
-        if (lastTapAt_ > 0 && t - lastTapAt_ < 200000) {
-            lastTapAt_ = 0;
-            return true;
-        }
-        if (down_ && !slid_ && !multiSlot_) {
-            pendingWake_ = true;
-        }
-        return false;
-    }
-
-    ~TouchTap() { closeDevice(); }
-
-private:
-    static bool testBit(const unsigned long *bits, int bit) {
-        constexpr int BpL = sizeof(unsigned long) * 8;
-        return (bits[bit / BpL] & (1UL << (bit % BpL))) != 0;
-    }
-
-    void openDevice(fcitx::EventLoop &loop) {
-        std::error_code ec;
-        for (const auto &entry :
-             std::filesystem::directory_iterator("/dev/input", ec)) {
-            const auto name = entry.path().filename().string();
-            if (name.rfind("event", 0) != 0) {
-                continue;
-            }
-            int fd = ::open(entry.path().c_str(),
-                            O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-            if (fd < 0) {
-                continue;
-            }
-            unsigned long props[(INPUT_PROP_CNT + sizeof(long) * 8 - 1) /
-                                (sizeof(long) * 8)]{};
-            unsigned long evbits[(EV_MAX + sizeof(long) * 8) /
-                                 (sizeof(long) * 8)]{};
-            unsigned long absbits[(ABS_MAX + sizeof(long) * 8) /
-                                  (sizeof(long) * 8)]{};
-            if (ioctl(fd, EVIOCGPROP(sizeof(props)), props) < 0 ||
-                !testBit(props, INPUT_PROP_DIRECT) ||
-                ioctl(fd, EVIOCGBIT(0, sizeof(evbits)), evbits) < 0 ||
-                !testBit(evbits, EV_ABS) ||
-                ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(absbits)), absbits) < 0 ||
-                (!testBit(absbits, ABS_MT_POSITION_X) &&
-                 !testBit(absbits, ABS_X))) {
-                ::close(fd);
-                continue;
-            }
-            input_absinfo ax{}, ay{};
-            const int codeX =
-                testBit(absbits, ABS_MT_POSITION_X) ? ABS_MT_POSITION_X : ABS_X;
-            const int codeY =
-                testBit(absbits, ABS_MT_POSITION_Y) ? ABS_MT_POSITION_Y : ABS_Y;
-            ioctl(fd, EVIOCGABS(codeX), &ax);
-            ioctl(fd, EVIOCGABS(codeY), &ay);
-            // ~4 mm of travel separates a tap from scrolling a page.
-            slopX_ = ax.resolution > 0
-                         ? ax.resolution * 4
-                         : std::max(1, (ax.maximum - ax.minimum) / 60);
-            slopY_ = ay.resolution > 0
-                         ? ay.resolution * 4
-                         : std::max(1, (ay.maximum - ay.minimum) / 60);
-            fd_ = fd;
-            io_ = loop.addIOEvent(
-                fd_, fcitx::IOEventFlag::In,
-                [this](fcitx::EventSourceIO *, int, fcitx::IOEventFlags flags) {
-                    if (flags.test(fcitx::IOEventFlag::Err) ||
-                        flags.test(fcitx::IOEventFlag::Hup)) {
-                        closeDevice();
-                        return true;
-                    }
-                    readEvents();
-                    return true;
-                });
-            io_->setEnabled(false);
-            FCITX_LOGC(::hotaru::log, Info)
-                << "touchscreen " << entry.path().string() << " slop " << slopX_
-                << "x" << slopY_;
-            return;
-        }
-    }
-
-    void closeDevice() {
-        io_.reset();
-        if (fd_ >= 0) {
-            ::close(fd_);
-            fd_ = -1;
-        }
-    }
-
-    void drain() {
-        input_event ev[32];
-        while (::read(fd_, ev, sizeof(ev)) > 0) {
-        }
-    }
-
-    void readEvents() {
-        input_event ev[32];
-        for (;;) {
-            const ssize_t n = ::read(fd_, ev, sizeof(ev));
-            if (n < 0) {
-                if (errno == ENODEV) {
-                    closeDevice();
-                }
-                return;
-            }
-            if (n == 0) {
-                return;
-            }
-            const size_t count = size_t(n) / sizeof(input_event);
-            for (size_t i = 0; i < count; i++) {
-                step(ev[i]);
-            }
-        }
-    }
-
-    void step(const input_event &ev) {
-        if (ev.type == EV_KEY && ev.code == BTN_TOUCH) {
-            if (ev.value == 1) {
-                down_ = true;
-                downAt_ = fcitx::now(CLOCK_MONOTONIC);
-                hasX_ = hasY_ = false;
-                slid_ = false;
-                multiSlot_ = false;
-                pendingWake_ = false;
-            } else if (ev.value == 0) {
-                const uint64_t t = fcitx::now(CLOCK_MONOTONIC);
-                const bool cleanTap =
-                    down_ && !slid_ && !multiSlot_ && (t - downAt_ < 300000);
-                down_ = false;
-                if (cleanTap) {
-                    if (pendingWake_) {
-                        pendingWake_ = false;
-                        if (onWake_) {
-                            onWake_();
-                        }
-                    } else {
-                        lastTapAt_ = t;
-                    }
-                } else {
-                    pendingWake_ = false;
-                    lastTapAt_ = 0;
-                }
-            }
-        } else if (ev.type == EV_ABS && down_) {
-            if (ev.code == ABS_MT_SLOT && ev.value != 0) {
-                multiSlot_ = true;
-                slid_ = true;
-                pendingWake_ = false;
-            } else if (!multiSlot_ &&
-                       (ev.code == ABS_MT_POSITION_X || ev.code == ABS_X)) {
-                if (!hasX_) {
-                    x0_ = ev.value;
-                    hasX_ = true;
-                } else if (std::abs(ev.value - x0_) > slopX_) {
-                    slid_ = true;
-                    pendingWake_ = false;
-                }
-            } else if (!multiSlot_ &&
-                       (ev.code == ABS_MT_POSITION_Y || ev.code == ABS_Y)) {
-                if (!hasY_) {
-                    y0_ = ev.value;
-                    hasY_ = true;
-                } else if (std::abs(ev.value - y0_) > slopY_) {
-                    slid_ = true;
-                    pendingWake_ = false;
-                }
-            }
-        }
-    }
-
-    int fd_ = -1;
-    int32_t slopX_ = 20, slopY_ = 20;
-    int32_t x0_ = 0, y0_ = 0;
-    bool watching_ = false;
-    bool down_ = false;
-    bool hasX_ = false, hasY_ = false;
-    bool slid_ = false;
-    bool multiSlot_ = false;
-    bool pendingWake_ = false;
-    uint64_t downAt_ = 0, lastTapAt_ = 0;
-    std::unique_ptr<fcitx::EventSourceIO> io_;
-    std::function<void()> onWake_;
-};
-
 // What the keyboard shows besides its keys, gathered from fcitx.
 struct State {
     Candidates candidates;
@@ -616,7 +385,6 @@ public:
 
     bool hasPanel() const { return panel_ != nullptr; }
     bool shown() const { return surface_ != nullptr; }
-    bool waitingForTap() const { return focused_ && userHidden_ && allowed_; }
     // Some text field has focus. Without one KWin won't show the panel, and
     // a buffer committed then is left on screen, drawn but dead to touch.
     void setFocused(bool focused);
@@ -754,8 +522,6 @@ public:
         return greeter_ || screenLocked_ || lockScreenField_ || tabletMode_ ||
                !kwinManaged_;
     }
-    void syncTapWatch();
-    void noteUserHide();
 
 private:
     FCITX_ADDON_DEPENDENCY_LOADER(wayland, instance_->addonManager());
@@ -777,9 +543,7 @@ private:
 
     fcitx::Instance *instance_;
     Uinput uinput_;
-    TouchTap tap_;
     uint64_t uinputUntil_ = 0;
-    uint64_t hiddenAt_ = 0;
     bool greeter_ = false;
     bool kwinManaged_ = false;
     bool tabletMode_ = false;
@@ -1070,7 +834,6 @@ void Connection::setFocused(bool focused) {
         userHidden_ = false;
         hide();
     }
-    addon_->syncTapWatch();
 }
 
 void Connection::setAllowed(bool allowed, bool quietIfFocused) {
@@ -1088,14 +851,11 @@ void Connection::setAllowed(bool allowed, bool quietIfFocused) {
     } else if (focused_) {
         show();
     }
-    addon_->syncTapWatch();
 }
 
 void Connection::userHide() {
     userHidden_ = true;
     hide();
-    addon_->noteUserHide();
-    addon_->syncTapWatch();
 }
 
 void Connection::userShow() {
@@ -1104,7 +864,6 @@ void Connection::userShow() {
     }
     userHidden_ = false;
     show();
-    addon_->syncTapWatch();
 }
 
 void Connection::setState(const State &state) {
@@ -1585,7 +1344,6 @@ void Connection::longPress(int32_t id) {
 Addon::Addon(fcitx::Instance *instance) : instance_(instance) {
     const char *sessionClass = std::getenv("XDG_SESSION_CLASS");
     greeter_ = sessionClass && std::string_view(sessionClass) == "greeter";
-    tap_.setWakeCallback([this]() { showVirtualKeyboard(); });
     initSessionWatch();
 
     auto *wl = wayland();
@@ -1600,33 +1358,19 @@ Addon::Addon(fcitx::Instance *instance) : instance_(instance) {
     closed_ = wl->call<fcitx::IWaylandModule::addConnectionClosedCallback>(
         [this](const std::string &, wl_display *display) {
             connections_.erase(display);
-            syncTapWatch();
             instance_->userInterfaceManager().updateAvailability();
         });
 
-    // Moving focus to a new text field clears the hide state. While focus
-    // stays in the same field, KWin re-sends surrounding_text on every
-    // text-input-v3 commit (window resize after hiding, page scroll, or a real
-    // tap), so only a confirmed touchscreen tap brings a hidden panel back.
-    events_.push_back(instance_->watchEvent(
-        fcitx::EventType::InputContextFocusIn,
-        fcitx::EventWatcherPhase::PostInputMethod, [this](fcitx::Event &) {
-            showVirtualKeyboard();
-        }));
-    events_.push_back(instance_->watchEvent(
-        fcitx::EventType::InputContextSurroundingTextUpdated,
-        fcitx::EventWatcherPhase::PostInputMethod, [this](fcitx::Event &) {
-            bool waiting = false;
-            for (const auto &[display, conn] : connections_) {
-                if (conn->waitingForTap()) {
-                    waiting = true;
-                    break;
-                }
-            }
-            if (waiting && tap_.shouldWake(hiddenAt_)) {
-                showVirtualKeyboard();
-            }
-        }));
+    // Touching an already-focused text field again (Chromium/GTK re-sending
+    // zwp_text_input_v3.enable, Qt sending show_input_panel, or the lock
+    // screen's keyboard button) triggers KWin's adoptInputMethodContext(),
+    // which re-sends surrounding_text and brings a hidden panel back.
+    for (auto type : {fcitx::EventType::InputContextFocusIn,
+                      fcitx::EventType::InputContextSurroundingTextUpdated}) {
+        events_.push_back(instance_->watchEvent(
+            type, fcitx::EventWatcherPhase::PostInputMethod,
+            [this](fcitx::Event &) { showVirtualKeyboard(); }));
+    }
     // Map the panel only while a text field has focus. Focus out comes
     // before the next focus in when it moves between fields, so look once
     // things have settled.
@@ -1821,22 +1565,6 @@ void Addon::updateAllowed(bool quietIfFocused) {
     for (auto &[display, conn] : connections_) {
         conn->setAllowed(allowed, quietIfFocused);
     }
-}
-
-void Addon::syncTapWatch() {
-    bool watch = false;
-    for (const auto &[display, conn] : connections_) {
-        if (conn->waitingForTap()) {
-            watch = true;
-            break;
-        }
-    }
-    tap_.setWatching(instance_->eventLoop(), watch);
-}
-
-void Addon::noteUserHide() {
-    hiddenAt_ = fcitx::now(CLOCK_MONOTONIC);
-    tap_.resetGesture();
 }
 
 void Addon::setFocused(bool focused) {

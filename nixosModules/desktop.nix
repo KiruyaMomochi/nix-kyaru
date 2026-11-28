@@ -263,17 +263,14 @@ in
         # method slot stays Fcitx 5 across the desktop and lock screen alike.
         i18n.inputMethod.fcitx5.addons = [ pkgs.kyaru.fcitx5-hotaru ];
 
-        # Grant the active seat user access to /dev/uinput (for Ctrl/Alt chords)
-        # and to direct touchscreens (so hotaru can tell a tap from a scroll
-        # while hidden on an already-focused field). Must sort before systemd's
-        # 73-seat-late.rules, which runs RUN{builtin}+="uaccess" on TAG=="uaccess".
+        # Grant the active seat user access to /dev/uinput for Ctrl/Alt chords
+        # (KWin drops modifiers on zwp_input_method_context_v1.keysym for v3 clients).
         services.udev.packages = [
           (pkgs.writeTextFile {
             name = "hotaru-udev-rules";
             destination = "/etc/udev/rules.d/70-hotaru.rules";
             text = ''
               KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess"
-              SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_TOUCHSCREEN}=="1", TAG+="uaccess"
             '';
           })
         ];

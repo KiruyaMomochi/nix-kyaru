@@ -1,0 +1,67 @@
+From: Kiruya Momochi <65301509+KiruyaMomochi@users.noreply.github.com>
+Subject: [PATCH] wayland/textinput_v3: only emit enableRequested on explicit enable
+
+TextInputV3Interface::enableRequested() is documented as being emitted
+whenever an already-enabled text-input receives another zwp_text_input_v3.enable
+request from the client (used by GTK and Chromium's ShowInputPanel() to re-open
+a dismissed on-screen keyboard when tapping an already-focused text field).
+
+Because state->pending.enabled intentionally stays true across commits until an
+explicit disable, checking `state->enabled && oldResourceEnabled` fired
+enableRequested() on every ordinary commit (such as set_cursor_rectangle updates
+during page scrolling, layout shifts, or window resize right after hiding the
+virtual keyboard), causing dismissed on-screen keyboards to immediately pop back
+up.
+
+Track whether zwp_text_input_v3.enable was actually issued in the pending frame
+and reset that one-shot flag on commit.
+
+---
+diff -uNr a/src/wayland/textinput_v3.cpp b/src/wayland/textinput_v3.cpp
+--- a/src/wayland/textinput_v3.cpp	2026-11-28 23:21:01.969563423 +0800
++++ b/src/wayland/textinput_v3.cpp	2026-11-28 23:22:46.038992001 +0800
+@@ -124,6 +124,7 @@
+     pending.contentHints = TextInputContentHints(TextInputContentHint::None);
+     pending.contentPurpose = TextInputContentPurpose::Normal;
+     pending.enabled = false;
++    pending.enableRequested = false;
+     pending.surroundingText = QString();
+     pending.surroundingTextCursorPosition = 0;
+     pending.surroundingTextSelectionAnchor = 0;
+@@ -368,6 +369,7 @@
+     // reset pending state to default
+     state->resetPending();
+     state->pending.enabled = true;
++    state->pending.enableRequested = true;
+ }
+ 
+ void TextInputV3InterfacePrivate::zwp_text_input_v3_disable(Resource *resource)
+@@ -454,6 +456,8 @@
+     state->serial++;
+ 
+     const auto oldResourceEnabled = state->enabled;
++    const bool explicitEnable = state->pending.enableRequested;
++    state->pending.enableRequested = false;
+     // state->pending.enabled is not reset.
+     state->enabled = state->pending.enabled;
+ 
+@@ -507,7 +511,7 @@
+     }
+     send_done(resource->handle, state->serial);
+ 
+-    if (state->enabled && oldResourceEnabled) {
++    if (explicitEnable && state->enabled && oldResourceEnabled) {
+         Q_EMIT q->enableRequested();
+     }
+ 
+diff -uNr a/src/wayland/textinput_v3_p.h b/src/wayland/textinput_v3_p.h
+--- a/src/wayland/textinput_v3_p.h	2026-11-28 23:21:01.969619878 +0800
++++ b/src/wayland/textinput_v3_p.h	2026-11-28 23:22:46.038772949 +0800
+@@ -33,6 +33,7 @@
+         TextInputContentHints contentHints = TextInputContentHint::None;
+         TextInputContentPurpose contentPurpose = TextInputContentPurpose::Normal;
+         bool enabled = false;
++        bool enableRequested = false;
+         QString surroundingText;
+         qint32 surroundingTextCursorPosition = 0;
+         qint32 surroundingTextSelectionAnchor = 0;
