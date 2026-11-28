@@ -30,6 +30,7 @@ in
     ./greptimedb.nix
     ./hardware-poller.nix
     ./hmc300t-relay.nix
+    ./focaltech-fingerprint.nix
   ];
 
   options = {

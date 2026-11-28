@@ -17,6 +17,7 @@ in
     };
     # Installed next to `environment`, picked at the SDDM session menu.
     hyprland.enable = mkEnableOption "Hyprland session (UWSM)";
+    hotaru.enable = mkEnableOption "Hotaru on-screen keyboard addon for fcitx5 (desktop, lock screen, and SDDM greeter)";
     kmscon.enable = mkOption {
       type = types.bool;
       default = true;
@@ -256,6 +257,34 @@ in
           };
         };
         systemd.services."kmsconvt@".serviceConfig.StateDirectory = "kmscon";
+      })
+      (mkIf cfg.hotaru.enable {
+        # The on-screen keyboard lives inside fcitx5, so KWin's single input
+        # method slot stays Fcitx 5 across the desktop and lock screen alike.
+        i18n.inputMethod.fcitx5.addons = [ pkgs.kyaru.fcitx5-hotaru ];
+
+        # Grant the active seat user access to /dev/uinput (for Ctrl/Alt chords)
+        # and to direct touchscreens (so hotaru can tell a tap from a scroll
+        # while hidden on an already-focused field).
+        services.udev.extraRules = ''
+          KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess"
+          SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_TOUCHSCREEN}=="1", TAG+="uaccess"
+        '';
+
+        # SDDM's Wayland greeter runs its own KWin as the sddm user without an
+        # input method by default; attach the same fcitx5 launcher so password
+        # entry works before the first login too.
+        services.displayManager.sddm.wayland.compositorCommand =
+          mkIf (config.services.displayManager.sddm.enable && config.services.displayManager.sddm.wayland.compositor == "kwin")
+            (mkForce (concatStringsSep " " [
+              "${getBin pkgs.kdePackages.kwin}/bin/kwin_wayland"
+              "--no-global-shortcuts"
+              "--no-kactivities"
+              "--no-lockscreen"
+              "--locale1"
+              "--inputmethod"
+              "${config.i18n.inputMethod.package}/libexec/fcitx5-wayland-launcher"
+            ]));
       })
     ]);
 }

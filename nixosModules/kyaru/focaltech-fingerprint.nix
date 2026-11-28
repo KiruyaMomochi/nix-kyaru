@@ -16,7 +16,7 @@ let
     buildInputs = with pkgs; [ glib gusb pixman nss libgudev ];
     installPhase = ''
       install -Dm755 ${cfg.vendorLib} $out/lib/libfprint.so
-      python3 ${./fingerprint-unversion-gusb.py} $out/lib/libfprint.so
+      python3 ${./_focaltech-unversion-gusb.py} $out/lib/libfprint.so
     '';
   };
 

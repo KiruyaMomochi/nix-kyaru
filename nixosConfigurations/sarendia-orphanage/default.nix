@@ -3,14 +3,13 @@
   imports = [
     ./hardware-configuration.nix
     ./fan.nix
-    ./fingerprint.nix
-    ./hotaru.nix
     ./tablet-mode.nix
     inputs.nixos-hardware.nixosModules.gpd-pocket-4
   ];
 
   kyaru.enable = true;
   kyaru.desktop.enable = true;
+  kyaru.desktop.hotaru.enable = true;
   virtualisation.podman.enable = true;
 
   fileSystems = {
