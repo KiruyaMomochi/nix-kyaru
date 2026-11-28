@@ -293,7 +293,6 @@ def cmd_check(gh: GitHubClient, *, run_bfr: bool) -> int:
         ("caddy-naive", chk_caddy),
         ("lmod", chk_lmod),
         ("maple-mono-nf-tc", chk_maple),
-        ("skvirt", lambda: chk_commit_pkg("packages/skvirt/default.nix", "Vendetta1871/skvirt")),
         ("ftfp-proxy", lambda: chk_commit_pkg("packages/ftfp-proxy/default.nix", "pccr10001/ftfp_proxy")),
         ("ddcci-plasmoid", chk_ddcci),
     ]
