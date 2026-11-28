@@ -265,11 +265,18 @@ in
 
         # Grant the active seat user access to /dev/uinput (for Ctrl/Alt chords)
         # and to direct touchscreens (so hotaru can tell a tap from a scroll
-        # while hidden on an already-focused field).
-        services.udev.extraRules = ''
-          KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess"
-          SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_TOUCHSCREEN}=="1", TAG+="uaccess"
-        '';
+        # while hidden on an already-focused field). Must sort before systemd's
+        # 73-seat-late.rules, which runs RUN{builtin}+="uaccess" on TAG=="uaccess".
+        services.udev.packages = [
+          (pkgs.writeTextFile {
+            name = "hotaru-udev-rules";
+            destination = "/etc/udev/rules.d/70-hotaru.rules";
+            text = ''
+              KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess"
+              SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_TOUCHSCREEN}=="1", TAG+="uaccess"
+            '';
+          })
+        ];
 
         # SDDM's Wayland greeter runs its own KWin as the sddm user without an
         # input method by default; attach the same fcitx5 launcher so password
