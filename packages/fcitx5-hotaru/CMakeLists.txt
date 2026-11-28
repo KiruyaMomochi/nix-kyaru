@@ -6,7 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 include(GNUInstallDirs)
 find_package(Fcitx5Core 5.1 REQUIRED)
-find_package(Fcitx5Module REQUIRED COMPONENTS Wayland)
+find_package(Fcitx5Module REQUIRED COMPONENTS Wayland DBus)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(Deps REQUIRED IMPORTED_TARGET wayland-client cairo pangocairo)
 pkg_get_variable(WAYLAND_PROTOCOLS_DIR wayland-protocols pkgdatadir)
@@ -42,7 +42,7 @@ target_link_options(hotaru PRIVATE -Wl,--no-undefined)
 target_compile_definitions(hotaru PRIVATE
     HOTARU_DATADIR="${CMAKE_INSTALL_FULL_DATADIR}/fcitx5/hotaru")
 target_link_libraries(hotaru PRIVATE
-    Fcitx5::Core Fcitx5::Module::Wayland PkgConfig::Deps)
+    Fcitx5::Core Fcitx5::Module::Wayland Fcitx5::Module::DBus PkgConfig::Deps)
 set_target_properties(hotaru PROPERTIES PREFIX "lib")
 
 install(TARGETS hotaru DESTINATION ${CMAKE_INSTALL_LIBDIR}/fcitx5)
