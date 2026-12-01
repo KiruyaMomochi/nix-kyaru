@@ -46,6 +46,11 @@
 
   kyaru.enable = true;
   kyaru.desktop.enable = true;
+  kyaru.theme = {
+    primary = "#C6B3FF";
+    accent = "#7EC4FC";
+    kmsconPadding = 12;
+  };
   kyaru.desktop.hyprland.enable = true;
 
   # The greeter's own Hyprland: built-in numpad on, same scale and cursor as the session

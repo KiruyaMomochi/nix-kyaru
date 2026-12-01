@@ -230,33 +230,21 @@ in
           package = mkDefault pkgs.kyaru.kmscon-rime;
           useXkbConfig = mkDefault true;
           # Isolate LevelDB userdb locks per VT (e.g. tty3 vs tty4).
-          extraOptions = mkDefault "--ime-user-dir /var/lib/kmscon/rime-%I";
+          extraOptions = mkMerge [
+            (mkBefore "--ime-user-dir /var/lib/kmscon/rime-%I")
+            (mkIf config.kyaru.theme.enable (mkAfter "--configdir /run/machine-theme/kmscon/%I"))
+          ];
           config = {
             hwaccel = mkDefault true;
             ime = mkDefault true;
             font-name = mkDefault "Maple Mono NF TC";
-            palette = mkDefault "custom";
-            palette-background = mkDefault "22, 16, 20";
-            palette-foreground = mkDefault "226, 214, 220";
-            palette-black = mkDefault "34, 26, 31";
-            palette-red = mkDefault "196, 92, 110";
-            palette-green = mkDefault "138, 170, 140";
-            palette-yellow = mkDefault "214, 172, 128";
-            palette-blue = mkDefault "124, 136, 184";
-            palette-magenta = mkDefault "176, 110, 140";
-            palette-cyan = mkDefault "118, 166, 172";
-            palette-light-grey = mkDefault "200, 186, 194";
-            palette-dark-grey = mkDefault "92, 76, 86";
-            palette-light-red = mkDefault "232, 128, 146";
-            palette-light-green = mkDefault "170, 200, 168";
-            palette-light-yellow = mkDefault "236, 202, 160";
-            palette-light-blue = mkDefault "160, 172, 216";
-            palette-light-magenta = mkDefault "214, 150, 182";
-            palette-light-cyan = mkDefault "156, 200, 204";
-            palette-white = mkDefault "244, 236, 240";
           };
         };
         systemd.services."kmsconvt@".serviceConfig.StateDirectory = "kmscon";
+        # kmscon parses argv in order: the final configdir wins, before reading
+        # kmscon.conf. Keep nixpkgs' login script and all other flags intact.
+        systemd.services."kmsconvt@".after = mkIf config.kyaru.theme.enable [ "machine-theme.service" ];
+        systemd.services."kmsconvt@".wants = mkIf config.kyaru.theme.enable [ "machine-theme.service" ];
       })
       (mkIf cfg.hotaru.enable {
         # The on-screen keyboard lives inside fcitx5, so KWin's single input

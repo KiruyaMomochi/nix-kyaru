@@ -9,6 +9,11 @@
 
   kyaru.enable = true;
   kyaru.desktop.enable = true;
+  kyaru.theme = {
+    primary = "#FFB499";
+    accent = "#F296B6";
+    kmsconPadding = 4;
+  };
   kyaru.desktop.hotaru.enable = true;
   virtualisation.podman.enable = true;
 

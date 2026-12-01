@@ -22,6 +22,11 @@
 
   kyaru.enable = true;
   kyaru.desktop.enable = true;
+  kyaru.theme = {
+    primary = "#EA8AAE";
+    accent = "#8AB8F0";
+    kmsconPadding = 6;
+  };
 
   networking.networkmanager.enable = false;
   networking.useNetworkd = true;
