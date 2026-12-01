@@ -1,0 +1,92 @@
+--- a/src/terminal.c
++++ b/src/terminal.c
+@@ -116,6 +116,8 @@
+ 
+ 	struct kmscon_asciinema *asciinema;
+ 	struct kmscon_ime *ime;
++	bool has_osc_bg;
++	uint8_t osc_bg[3];
+ };
+ 
+ #define BLINK_TIMER_NS (500 * 1000 * 1000) // Blinking interval 500ms
+@@ -341,6 +343,12 @@
+ 	scr->pending = false;
+ 
+ 	tsm_vte_get_def_attr(scr->term->vte, &attr);
++	if (scr->term->has_osc_bg) {
++		attr.bccode = -1;
++		attr.br = scr->term->osc_bg[0];
++		attr.bg = scr->term->osc_bg[1];
++		attr.bb = scr->term->osc_bg[2];
++	}
+ 	kmscon_ime_build_overlay(scr->term->ime,
+ 				 scr->txt->font ? scr->txt->font : scr->term->font,
+ 				 &attr, &overlay);
+@@ -514,9 +522,37 @@
+ 	kmscon_asciinema_start(term->asciinema);
+ }
+ 
++static int osc_hex_nibble(char c)
++{
++	if (c >= '0' && c <= '9')
++		return c - '0';
++	if (c >= 'a' && c <= 'f')
++		return c - 'a' + 10;
++	if (c >= 'A' && c <= 'F')
++		return c - 'A' + 10;
++	return -1;
++}
++
++static bool parse_osc_hex_rgb(const char *s, uint8_t out[3])
++{
++	int h[6];
++
++	for (int i = 0; i < 6; ++i) {
++		h[i] = osc_hex_nibble(s[i]);
++		if (h[i] < 0)
++			return false;
++	}
++	out[0] = (uint8_t)((h[0] << 4) | h[1]);
++	out[1] = (uint8_t)((h[2] << 4) | h[3]);
++	out[2] = (uint8_t)((h[4] << 4) | h[5]);
++	return true;
++}
++
+ static void osc_event(struct tsm_vte *vte, const char *osc_string, size_t osc_len, void *data)
+ {
+ 	struct kmscon_terminal *term = data;
++	struct tsm_screen_attr attr;
++	uint8_t rgb[3];
+ 
+ 	if (strcmp(osc_string, "setBackground") == 0) {
+ 		log_info("Got OSC setBackground");
+@@ -524,6 +560,20 @@
+ 	} else if (strcmp(osc_string, "setForeground") == 0) {
+ 		log_info("Got OSC setForeground");
+ 		kmscon_session_set_foreground(term->session);
++	} else if (osc_len == 10 && strncmp(osc_string, "11;#", 4) == 0 &&
++		   parse_osc_hex_rgb(osc_string + 4, rgb)) {
++		term->has_osc_bg = true;
++		memcpy(term->osc_bg, rgb, 3);
++		tsm_vte_get_def_attr(term->vte, &attr);
++		attr.bccode = -1;
++		attr.br = rgb[0];
++		attr.bg = rgb[1];
++		attr.bb = rgb[2];
++		tsm_screen_set_def_attr(term->console, &attr);
++	} else if (strcmp(osc_string, "111") == 0) {
++		term->has_osc_bg = false;
++		tsm_vte_get_def_attr(term->vte, &attr);
++		tsm_screen_set_def_attr(term->console, &attr);
+ 	}
+ }
+ 
+@@ -1573,7 +1623,7 @@
+ 		if (ret)
+ 			goto err_blink;
+ 	}
+-	if (term->conf->asciicast) {
++	if (term->conf->asciicast && term->conf->asciicast[0]) {
+ 		ret = kmscon_asciinema_new(&term->asciinema, term->eloop, term->conf->asciicast,
+ 					   term->conf->asciicast_loop, asciinema_write, term);
+ 		if (ret)

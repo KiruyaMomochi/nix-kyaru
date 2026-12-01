@@ -51,6 +51,7 @@ kmscon.overrideAttrs (old: {
     ./padding.patch
     ./asciinema-input.patch
     ./test-fixture.patch
+    ./osc11-bg.patch
   ];
 
   postPatch = (old.postPatch or "") + ''
