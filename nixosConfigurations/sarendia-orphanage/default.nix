@@ -42,6 +42,13 @@
   hardware.graphics.enable = true;
   hardware.bluetooth.enable = true;
 
+  # Keep the integrated UVC camera (2ef4:5820) out of 2s USB autosuspend loops;
+  # repeated resets trigger an AMD-Vi IO_PAGE_FAULT that kills xhci_hcd 0000:c7:00.0
+  # along with the internal keyboard, touchpad, and Bluetooth on the same controller.
+  services.udev.extraRules = ''
+    ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="2ef4", ATTR{idProduct}=="5820", ATTR{power/control}="on"
+  '';
+
   # Pinned to what the installer assigned, so other modules can refer to it.
   users.users.kyaru.uid = 1000;
   users.users.kyaru.openssh.authorizedKeys.keys = [
