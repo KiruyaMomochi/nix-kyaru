@@ -73,6 +73,8 @@ in
         opentelemetry-collector-releases = prev.opentelemetry-collector-releases.override {
           buildGoModule = final.buildGo126Module;
         };
+        # nixpkgs-unstable still ships 0.41.1; bump to 0.45.0+ for Firefox WebDriver BiDi & attach.
+        agent-browser = final.kyaru.agent-browser;
       }
     );
   };
