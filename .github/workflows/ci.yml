@@ -35,6 +35,7 @@ jobs:
           nix eval .#nixosConfigurations --apply 'builtins.attrNames' --json
           nix eval .#homeConfigurations --apply 'builtins.attrNames' --json
           nix eval .#packages.x86_64-linux --apply 'builtins.attrNames' --json
+          nix eval .#packages.aarch64-linux --apply 'builtins.attrNames' --json
 
   build-packages:
     runs-on: ubuntu-latest
@@ -75,6 +76,7 @@ jobs:
       matrix:
         host:
           - caon
+          - sarendia-orphanage
           - dragons-nest
           - twinkle-wish
           - mercurius-foundation
@@ -123,3 +125,43 @@ jobs:
           attic_endpoint: ${{ secrets.ATTIC_ENDPOINT }}
       - name: Build Home Configuration
         run: nix build .#homeConfigurations.kyaru.activationPackage --no-link -L
+
+  build-arm64-kernels:
+    runs-on: ubuntu-24.04-arm
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: lucent-base
+            attr: nixosConfigurations.lucent-academy.config.boot.kernelPackages.kernel
+          - name: lucent-cxsd
+            attr: nixosConfigurations.lucent-academy.config.specialisation.cxsd.configuration.boot.kernelPackages.kernel
+          - name: lucent-el2-cxsd
+            attr: nixosConfigurations.lucent-academy.config.specialisation.el2-cxsd.configuration.boot.kernelPackages.kernel
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup Nix with Cache
+        uses: ./.github/actions/setup-nix
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+          attic_token: ${{ secrets.ATTIC_TOKEN }}
+          attic_endpoint: ${{ secrets.ATTIC_ENDPOINT }}
+      - name: Build Kernel (${{ matrix.name }})
+        run: nix build .#${{ matrix.attr }} --no-link --print-out-paths -L
+
+  build-arm64-hosts:
+    runs-on: ubuntu-24.04-arm
+    needs: [check, build-arm64-kernels]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup Nix with Cache
+        uses: ./.github/actions/setup-nix
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+          attic_token: ${{ secrets.ATTIC_TOKEN }}
+          attic_endpoint: ${{ secrets.ATTIC_ENDPOINT }}
+      - name: Build lucent-academy & Home
+        run: |
+          nix build .#nixosConfigurations.lucent-academy.config.system.build.toplevel --no-link -L
+          nix build '.#homeConfigurations."kyaru@lucent-academy".activationPackage' --no-link -L
