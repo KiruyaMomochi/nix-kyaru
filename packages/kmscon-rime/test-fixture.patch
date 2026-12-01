@@ -1,0 +1,27 @@
+diff --git a/tests/test_issue.c b/tests/test_issue.c
+index 6c1c469..7b226e3 100644
+--- a/tests/test_issue.c
++++ b/tests/test_issue.c
+@@ -45,11 +45,20 @@ static int test_missing_interface(void)
+ 
+ int main()
+ {
+-	char *search_path = ISSUE_DEFAULT_PATH;
++	char path[] = "/tmp/kmscon-test-issue-main-XXXXXX";
++	int fd = mkstemp(path);
++	static const char issue[] = "kmscon test\n";
++
++	if (fd < 0 || write(fd, issue, sizeof(issue) - 1) != sizeof(issue) - 1)
++		return EXIT_FAILURE;
++	close(fd);
+ 	const char *ip;
+ 	size_t buf_len;
+ 	struct addr_book *book;
+-	char *buf = kmscon_issue_get_buffer(search_path, "faketty1", &buf_len);
++	char *buf = kmscon_issue_get_buffer(path, "faketty1", &buf_len);
++	unlink(path);
++	if (!buf)
++		return EXIT_FAILURE;
+ 
+ 	if (test_missing_interface())
+ 		return EXIT_FAILURE;

@@ -2,6 +2,8 @@
   lib,
   kmscon,
   librime,
+  makeFontsConf,
+  dejavu_fonts,
   rime-data,
   formats,
   runCommand,
@@ -39,15 +41,26 @@ let
 in
 kmscon.overrideAttrs (old: {
   pname = "kmscon-rime";
+  doCheck = true;
 
   patches = (old.patches or [ ]) ++ [
     ./wiring.patch
     ./touchscreen-orientation.patch
+    ./braille-blocks.patch
+    ./vt-sync-mods.patch
+    ./padding.patch
+    ./test-fixture.patch
   ];
 
   postPatch = (old.postPatch or "") + ''
     cp ${./ime.h} src/ime.h
     cp ${./ime.c} src/ime.c
+  '';
+
+  preCheck = (old.preCheck or "") + ''
+    export FONTCONFIG_FILE=${makeFontsConf { fontDirectories = [ dejavu_fonts ]; }}
+    export XDG_CACHE_HOME="$TMPDIR/fontconfig-cache"
+    mkdir -p "$XDG_CACHE_HOME"
   '';
 
   buildInputs = (old.buildInputs or [ ]) ++ [

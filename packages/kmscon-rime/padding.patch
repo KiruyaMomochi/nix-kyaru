@@ -1,0 +1,386 @@
+diff --git a/docs/man/kmscon.1.xml.in b/docs/man/kmscon.1.xml.in
+index 4e7ba4a..cbe3288 100644
+--- a/docs/man/kmscon.1.xml.in
++++ b/docs/man/kmscon.1.xml.in
+@@ -659,6 +659,16 @@
+         </listitem>
+       </varlistentry>
+ 
++      <varlistentry>
++        <term><option>--padding {pixels}</option></term>
++        <listitem>
++          <para>Minimum border around the centered text grid, in pixels (default: 0).
++                Excessive padding is clamped to leave at least one cell per dimension.
++                Unused pixels, including partial-cell remainders, use the default
++                terminal background color.</para>
++        </listitem>
++      </varlistentry>
++
+       <varlistentry>
+         <term><option>--font-size {pixels}</option></term>
+         <listitem>
+diff --git a/docs/man/kmscon.conf.5.xml.in b/docs/man/kmscon.conf.5.xml.in
+index 2314362..5982558 100644
+--- a/docs/man/kmscon.conf.5.xml.in
++++ b/docs/man/kmscon.conf.5.xml.in
+@@ -533,6 +533,16 @@ font-name=Ubuntu Mono
+         </listitem>
+       </varlistentry>
+ 
++      <varlistentry>
++        <term><option>padding</option></term>
++        <listitem>
++          <para>Minimum border around the centered text grid, in pixels (default: 0).
++                Excessive padding is clamped to leave at least one cell per dimension.
++                Unused pixels, including partial-cell remainders, use the default
++                terminal background color.</para>
++        </listitem>
++      </varlistentry>
++
+       <varlistentry>
+         <term><option>font-size</option></term>
+         <listitem>
+diff --git a/src/config.c b/src/config.c
+index 32ff467..9298914 100644
+--- a/src/config.c
++++ b/src/config.c
+@@ -199,6 +199,8 @@ static void print_help()
+ 		"\t                                      optional\n"
+ 		"\n"
+ 		"Font Options:\n"
++		"	    --padding <pixels>      [0]\n"
++		"	                              Minimum border around the text grid\n"
+ 		"\t    --font-engine <engine>  [freetype]\n"
+ 		"\t                              Font rendering engine\n"
+ 		"\t    --font-size <pixels>    [0]\n"
+@@ -1027,6 +1029,7 @@ int kmscon_conf_new(struct conf_ctx **out)
+ 		CONF_OPTION_BOOL(0, "natural-scrolling", &conf->natural_scrolling, false),
+ 		CONF_OPTION_BOOL(0, "soft-cursor", &conf->soft_cursor, false),
+ 		CONF_OPTION_UINT(0, "dpms-timeout", &conf->dpms_timeout, 600),
++		CONF_OPTION_UINT(0, "padding", &conf->padding, 0),
+ 		CONF_OPTION_BOOL(0, "ime", &conf->ime, false),
+ 		CONF_OPTION_STRING(0, "ime-shared-dir", &conf->ime_shared_dir,
+ 				   BUILD_IME_SHARED_DIR),
+diff --git a/src/config.h b/src/config.h
+index 88cdb40..2953b66 100644
+--- a/src/config.h
++++ b/src/config.h
+@@ -149,6 +149,8 @@ struct kmscon_conf_t {
+ 	bool soft_cursor;
+ 	/* DPMS screen timeout in seconds (0 = disabled) */
+ 	unsigned int dpms_timeout;
++	/* Minimum border in pixels (clamped to leave room for one cell). */
++	unsigned int padding;
+ 	/* Enable librime input method */
+ 	bool ime;
+ 	/* librime shared data directory */
+diff --git a/src/render/bbulk.c b/src/render/bbulk.c
+index b661bdd..0f955b6 100644
+--- a/src/render/bbulk.c
++++ b/src/render/bbulk.c
+@@ -82,6 +82,7 @@ struct bbulk {
+ 	struct video_rect *damage_rects;
+ 	unsigned int damage_rect_len;
+ 	uint8_t redraw;
++	bool full_damage;
+ };
+ 
+ static int bbulk_init(struct kmscon_text *txt)
+@@ -146,6 +147,7 @@ static int bbulk_set(struct kmscon_text *txt)
+ 	txt->cols = txt->max_cols;
+ 	txt->rows = txt->max_rows;
+ 	compute_border(txt);
++	bb->redraw = 2;
+ 
+ 	bb->cell_count = txt->max_cols * txt->max_rows;
+ 	max_damage_rects = SHL_DIV_ROUND_UP(txt->max_cols, DAMAGE_MERGE_LEN + 1) * txt->max_rows;
+@@ -648,8 +650,14 @@ static int bbulk_render(struct kmscon_text *txt)
+ 
+ 	// log_debug("bbulk, redraw %d cells", bb->requests);
+ 	if (display_supports_damage(txt->disp)) {
+-		bbulk_compute_damage(txt);
+-		display_set_damage(txt->disp, bb->damage_rect_len, bb->damage_rects);
++		if (bb->full_damage) {
++			bb->damage_rects[0] = (struct video_rect){0, 0, bb->sw, bb->sh};
++			bb->damage_rect_len = 1;
++			display_set_damage(txt->disp, bb->damage_rect_len, bb->damage_rects);
++		} else {
++			bbulk_compute_damage(txt);
++			display_set_damage(txt->disp, bb->damage_rect_len, bb->damage_rects);
++		}
+ 	}
+ 	return ret;
+ }
+@@ -671,6 +679,7 @@ static int bbulk_prepare(struct kmscon_text *txt, struct tsm_screen_attr *attr)
+ 
+ 	bb->attr = *attr;
+ 
++	bb->full_damage = bb->redraw != 0;
+ 	if (bb->redraw) {
+ 		display_clear(txt->disp, attr->br, attr->bg, attr->bb);
+ 		for (i = 0; i < bb->cell_count; i++)
+diff --git a/src/render/gltex.c b/src/render/gltex.c
+index b93a822..c3c96bb 100644
+--- a/src/render/gltex.c
++++ b/src/render/gltex.c
+@@ -527,7 +527,7 @@ static int gltex_draw_cell(struct kmscon_text *txt, const struct tsm_screen_cell
+ 	if (atlas->cache_num >= atlas->cache_size)
+ 		return -ERANGE;
+ 
+-	width = glglyph->double_width ? 2.0 : 1.0;
++	width = glglyph->double_width && posx + 1 < txt->cols ? 2.0 : 1.0;
+ 	gt->previous_overflow = glglyph->double_width;
+ 
+ 	idx = atlas->cache_num * 2 * 6;
+diff --git a/src/render/text.c b/src/render/text.c
+index 4b59c4f..5df197b 100644
+--- a/src/render/text.c
++++ b/src/render/text.c
+@@ -317,12 +317,21 @@ unsigned int kmscon_text_get_height(struct kmscon_text *txt)
+ 		return display_get_width(txt->disp);
+ }
+ 
++/* Clamp padding before subtracting, retaining at least one cell if it fits. */
++static unsigned int padded_cells(unsigned int size, unsigned int cell, unsigned int padding)
++{
++	if (size < cell)
++		return 0;
++	padding = min(padding, (size - cell) / 2);
++	return (size - 2 * padding) / cell;
++}
++
+ unsigned int kmscon_text_get_cols(struct kmscon_text *txt, unsigned int font_width)
+ {
+ 	if (!txt || !font_width)
+ 		return 0;
+ 
+-	return kmscon_text_get_width(txt) / font_width;
++	return padded_cells(kmscon_text_get_width(txt), font_width, txt->padding);
+ }
+ 
+ unsigned int kmscon_text_get_rows(struct kmscon_text *txt, unsigned int font_height)
+@@ -330,7 +339,7 @@ unsigned int kmscon_text_get_rows(struct kmscon_text *txt, unsigned int font_hei
+ 	if (!txt || !font_height)
+ 		return 0;
+ 
+-	return kmscon_text_get_height(txt) / font_height;
++	return padded_cells(kmscon_text_get_height(txt), font_height, txt->padding);
+ }
+ 
+ /**
+diff --git a/src/render/text.h b/src/render/text.h
+index a5e87f6..46c2acc 100644
+--- a/src/render/text.h
++++ b/src/render/text.h
+@@ -64,6 +64,7 @@ struct kmscon_text {
+ 	unsigned int rows;
+ 	unsigned int max_cols;
+ 	unsigned int max_rows;
++	unsigned int padding;
+ 	bool rendering;
+ 	enum Orientation orientation;
+ 	bool blinking;
+diff --git a/src/terminal.c b/src/terminal.c
+index 7ec2229..e1a777f 100644
+--- a/src/terminal.c
++++ b/src/terminal.c
+@@ -121,7 +121,10 @@ struct kmscon_terminal {
+ #define BLINK_TIMER_NS (500 * 1000 * 1000) // Blinking interval 500ms
+ #define BLINK_CURSOR_TYPING 1		   // After keypress, wait 1s before blinking the cursor
+ 
+-static void coord_to_cell(struct kmscon_terminal *term, int32_t x, int32_t y, unsigned int *posx,
++static unsigned int term_min_width(struct kmscon_terminal *term);
++static unsigned int term_min_height(struct kmscon_terminal *term);
++
++static void coord_to_cell(struct kmscon_terminal *term, int32_t *x, int32_t *y, unsigned int *posx,
+ 			  unsigned int *posy)
+ {
+ 	int w = term->cols;
+@@ -136,8 +139,14 @@ static void coord_to_cell(struct kmscon_terminal *term, int32_t x, int32_t y, un
+ 	fw = term->font->width;
+ 	fh = term->font->height;
+ 
+-	*posx = min(x / fw, w - 1);
+-	*posy = min(y / fh, h - 1);
++	/* Input spans the whole logical display; renderers center the cell grid.
++	 * Keep pointer drawing and mouse reports in grid-relative pixels too. */
++	*x -= ((int32_t)term_min_width(term) - w * fw) / 2;
++	*y -= ((int32_t)term_min_height(term) - h * fh) / 2;
++	*x = max(0, min(*x, w * fw - 1));
++	*y = max(0, min(*y, h * fh - 1));
++	*posx = *x / fw;
++	*posy = *y / fh;
+ }
+ 
+ static void draw_pointer(struct screen *scr)
+@@ -883,6 +892,7 @@ int terminal_add_display(struct kmscon_terminal *term, struct display *disp)
+ 		goto err_cb;
+ 	}
+ 
++	scr->txt->padding = term->conf->padding;
+ 	dlist_link(&term->screens, &scr->list);
+ 
+ 	terminal_update_size_notify(term);
+@@ -1226,10 +1236,10 @@ static void pointer_event(struct input *input, struct input_pointer_event *ev, v
+ 		term->pointer.x = ev->pointer_x;
+ 		term->pointer.y = ev->pointer_y;
+ 
+-		coord_to_cell(term, term->pointer.x, term->pointer.y, &term->pointer.posx,
++		coord_to_cell(term, &term->pointer.x, &term->pointer.y, &term->pointer.posx,
+ 			      &term->pointer.posy);
+ 		term->pointer.visible = true;
+-		hw_cursor_show(term, ev->pointer_x, ev->pointer_y);
++		hw_cursor_show(term, term->pointer.x, term->pointer.y);
+ 	}
+ 
+ 	if (tsm_vte_get_mouse_mode(term->vte) != TSM_MOUSE_TRACK_DISABLE &&
+diff --git a/tests/test_bbulk.c b/tests/test_bbulk.c
+index c18b27f..0996ca7 100644
+--- a/tests/test_bbulk.c
++++ b/tests/test_bbulk.c
+@@ -95,12 +95,16 @@ bool display_supports_damage(struct display *disp)
+ 	(void)disp;
+ 	return true;
+ }
++static unsigned int clears;
++static struct video_rect last_damage;
++
+ int display_clear(struct display *disp, uint8_t r, uint8_t g, uint8_t b)
+ {
+ 	(void)disp;
+ 	(void)r;
+ 	(void)g;
+ 	(void)b;
++	++clears;
+ 	return 0;
+ }
+ int display_blend(struct display *disp, const struct video_blend_req *req)
+@@ -112,8 +116,8 @@ int display_blend(struct display *disp, const struct video_blend_req *req)
+ void display_set_damage(struct display *disp, size_t n_rect, struct video_rect *damages)
+ {
+ 	(void)disp;
+-	(void)n_rect;
+-	(void)damages;
++	if (n_rect == 1)
++		last_damage = damages[0];
+ }
+ void display_set_cursor_offset(struct display *disp, int32_t x, int32_t y)
+ {
+@@ -178,7 +182,24 @@ int main(void)
+ 	assert(ret == 0);
+ 	ret = bbulk_render(&txt);
+ 	assert(ret == 0);
+-	assert(bb->damage_rect_len > 0);
++	assert(bb->damage_rect_len == 1);
++	assert(clears == 1);
++	assert(last_damage.x1 == 0 && last_damage.y1 == 0);
++	assert(last_damage.x2 == 640 && last_damage.y2 == 480);
++
++	/* A smaller grid leaves a border on every side, even after rotation. */
++	for (unsigned int o = OR_NORMAL; o <= OR_LEFT; ++o) {
++		txt.orientation = o;
++		bbulk_resize(&txt, 20, 10);
++		assert(bb->off_x > 0 && bb->off_y > 0);
++		assert(bb->max_x < 640 && bb->max_y < 480);
++		for (unsigned int frame = 0; frame < 2; ++frame) {
++			assert(bbulk_prepare(&txt, &attr) == 0);
++			assert(bbulk_render(&txt) == 0);
++			assert(last_damage.x2 == 640 && last_damage.y2 == 480);
++		}
++	}
++	assert(clears == 9);
+ 
+ 	bbulk_unset(&txt);
+ 	assert(bb->cells == NULL);
+diff --git a/tests/test_conf.c b/tests/test_conf.c
+index 49d3b3c..d0f1961 100644
+--- a/tests/test_conf.c
++++ b/tests/test_conf.c
+@@ -127,8 +127,24 @@ void test_parse_screen(const char *config, struct kmscon_conf_screen *screen, in
+ 	}
+ }
+ 
++static void test_padding(void)
++{
++	struct conf_ctx *ctx;
++	struct kmscon_conf_t *conf;
++	char config[] = "padding=17\n";
++
++	assert(kmscon_conf_new(&ctx) == 0);
++	conf_ctx_reset(ctx);
++	conf = conf_ctx_get_mem(ctx);
++	assert(conf->padding == 0);
++	assert(parse_buffer(ctx->opts, ctx->onum, config, strlen(config)) == 0);
++	assert(conf->padding == 17);
++	conf_ctx_free(ctx);
++}
++
+ int main()
+ {
++	test_padding();
+ 	test_parse_mode(config_file, parsed_modes, 6);
+ 	test_parse_screen(screen_conf, parsed_screens, 3);
+ 
+diff --git a/tests/meson.build b/tests/meson.build
+index ea153f8..5b5b264 100644
+--- a/tests/meson.build
++++ b/tests/meson.build
+@@ -110,3 +110,11 @@ test_conf = executable(
+ )
+ test('test_conf', test_conf)
+ 
++test_geometry = executable(
++    'test_geometry',
++    'test_geometry.c',
++    include_directories: src_inc,
++    dependencies: render_deps,
++    link_args: ['-Wl,--wrap=display_get_width', '-Wl,--wrap=display_get_height'],
++)
++test('test_geometry', test_geometry)
+diff --git a/tests/test_geometry.c b/tests/test_geometry.c
+new file mode 100644
+index 0000000..8fe2f02
+--- /dev/null
++++ b/tests/test_geometry.c
+@@ -0,0 +1,41 @@
++/* Test the shared geometry used by both renderers, without a DRM device. */
++#include <assert.h>
++#include <limits.h>
++#include "render/text.h"
++
++unsigned int __wrap_display_get_width(struct display *disp)
++{
++	return 641;
++}
++
++unsigned int __wrap_display_get_height(struct display *disp)
++{
++	return 483;
++}
++
++int main(void)
++{
++	struct kmscon_text txt = { .disp = (struct display *)1 };
++
++	for (unsigned int o = OR_NORMAL; o <= OR_LEFT; ++o) {
++		unsigned int width, height;
++
++		txt.orientation = o;
++		width = kmscon_text_get_width(&txt);
++		height = kmscon_text_get_height(&txt);
++		txt.padding = 0;
++		assert(kmscon_text_get_cols(&txt, 8) == width / 8);
++		assert(kmscon_text_get_rows(&txt, 16) == height / 16);
++		txt.padding = 17;
++		assert(kmscon_text_get_cols(&txt, 8) == (width - 34) / 8);
++		assert(kmscon_text_get_rows(&txt, 16) == (height - 34) / 16);
++		txt.padding = UINT_MAX;
++		assert(kmscon_text_get_cols(&txt, 8) == 1);
++		assert(kmscon_text_get_rows(&txt, 16) == 1);
++		assert(kmscon_text_get_cols(&txt, width + 1) == 0);
++		assert(kmscon_text_get_rows(&txt, height + 1) == 0);
++		assert(kmscon_text_get_cols(&txt, 0) == 0);
++		assert(kmscon_text_get_rows(&txt, 0) == 0);
++	}
++	return 0;
++}

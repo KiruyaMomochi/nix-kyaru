@@ -1,0 +1,232 @@
+diff --git a/src/input/input_internal.h b/src/input/input_internal.h
+index 08e7d4e..ecbfbfe 100644
+--- a/src/input/input_internal.h
++++ b/src/input/input_internal.h
+@@ -135,6 +135,7 @@ struct input {
+ 	 * modifiers held on the other devices.
+ 	 */
+ 	struct xkb_state *state;
++	bool sync_mods_pending;
+ 	struct xkb_compose_state *compose_state;
+ 	struct xkb_compose_table *compose_table;
+ 
+diff --git a/src/input/input_uxkb.c b/src/input/input_uxkb.c
+index bc70d76..953910d 100644
+--- a/src/input/input_uxkb.c
++++ b/src/input/input_uxkb.c
+@@ -30,6 +30,7 @@
+ #include <stdbool.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <sys/ioctl.h>
+ #include <unistd.h>
+ #include <xkbcommon/xkbcommon-compose.h>
+ #include <xkbcommon/xkbcommon.h>
+@@ -156,6 +157,7 @@ int uxkb_layout_init(struct input *input, const char *model, const char *layout,
+ 		goto err_keymap;
+ 	}
+ 
++	input->sync_mods_pending = true;
+ 	return 0;
+ err_keymap:
+ 	xkb_keymap_unref(input->keymap);
+@@ -422,6 +424,41 @@ static void uxkb_dev_repeat(struct input_dev *dev, unsigned int state)
+ 	ev_timer_update(dev->repeat_timer, &spec);
+ }
+ 
++/* Wait for an actual key press: the previous VT may still hold EVIOCGRAB
++ * during wake-up and swallow releases of modifiers sampled too early. */
++static void uxkb_sync_mods(struct input *input, uint16_t code)
++{
++	static const uint16_t mod_keys[] = {
++		KEY_LEFTSHIFT, KEY_RIGHTSHIFT,
++		KEY_LEFTCTRL, KEY_RIGHTCTRL,
++		KEY_LEFTALT, KEY_RIGHTALT,
++		KEY_LEFTMETA, KEY_RIGHTMETA,
++	};
++	unsigned long held[(KEY_CNT + LONG_BIT - 1) / LONG_BIT] = {0};
++	unsigned long keys[sizeof(held) / sizeof(*held)];
++	struct input_dev *dev;
++	size_t i;
++
++	input->sync_mods_pending = false;
++	dlist_for_each_entry(dev, &input->devices, list)
++	{
++		if (!dev->initialized || dev->rfd < 0 || !(dev->capabilities & DEVICE_HAS_KEYS))
++			continue;
++		memset(keys, 0, sizeof(keys));
++		if (ioctl(dev->rfd, EVIOCGKEY(sizeof(keys)), keys) < 0)
++			continue;
++		for (i = 0; i < sizeof(held) / sizeof(*held); ++i)
++			held[i] |= keys[i];
++	}
++
++	for (i = 0; i < sizeof(mod_keys) / sizeof(*mod_keys); ++i) {
++		/* The current event will update this key exactly once below. */
++		if (mod_keys[i] != code && input_bit_is_set(held, mod_keys[i]))
++			xkb_state_update_key(input->state, mod_keys[i] + EVDEV_KEYCODE_OFFSET,
++					     XKB_KEY_DOWN);
++	}
++}
++
+ int uxkb_dev_process(struct input_dev *dev, uint16_t key_state, uint16_t code)
+ {
+ 	struct xkb_state *state;
+@@ -436,6 +473,9 @@ int uxkb_dev_process(struct input_dev *dev, uint16_t key_state, uint16_t code)
+ 	if (key_state == KEY_REPEATED)
+ 		return -ENOKEY;
+ 
++	if (key_state == KEY_PRESSED && dev->input->sync_mods_pending)
++		uxkb_sync_mods(dev->input, code);
++
+ 	state = dev->input->state;
+ 	compose_state = dev->input->compose_state;
+ 	keycode = code + EVDEV_KEYCODE_OFFSET;
+@@ -557,8 +597,7 @@ void uxkb_wake_up(struct input *input)
+ 	 * On VT re-entry, there are some race conditions about the state of the key
+ 	 * So to avoid sticky modifiers, save only the "locked mods" (like Ver Num)
+ 	 * and recreate a new clear state.
+-	 * The drawback is that the keys that are held when you switch to this VT
+-	 * will need to be pressed again.
++	 * Held modifiers are sampled lazily on the first key press after re-entry.
+ 	 */
+ 	locked_mods = xkb_state_serialize_mods(input->state, XKB_STATE_MODS_LOCKED);
+ 	locked_layout = xkb_state_serialize_layout(input->state, XKB_STATE_LAYOUT_LOCKED);
+@@ -573,6 +612,7 @@ void uxkb_wake_up(struct input *input)
+ 	}
+ 
+ 	xkb_state_update_mask(input->state, 0, 0, locked_mods, 0, 0, locked_layout);
++	input->sync_mods_pending = true;
+ 
+ 	if (input->compose_state)
+ 		xkb_compose_state_reset(input->compose_state);
+diff --git a/tests/meson.build b/tests/meson.build
+index 5f537ea..ea153f8 100644
+--- a/tests/meson.build
++++ b/tests/meson.build
+@@ -48,6 +48,15 @@ test_bbulk = executable(
+ )
+ test('test_bbulk', test_bbulk)
+ 
++test_modifiers = executable(
++    'test_modifiers',
++    'test_modifiers.c',
++    include_directories: src_inc,
++    dependencies: input_deps,
++    link_args: ['-Wl,--wrap=ioctl'],
++)
++test('test_modifiers', test_modifiers)
++
+ test_asciinema = executable(
+     'test_asciinema',
+     'test_asciinema.c',
+diff --git a/tests/test_modifiers.c b/tests/test_modifiers.c
+new file mode 100644
+index 0000000..a13987f
+--- /dev/null
++++ b/tests/test_modifiers.c
+@@ -0,0 +1,104 @@
++/* Exercise the real XKB input path with two evdev keyboard snapshots. */
++#include <assert.h>
++#include <linux/input.h>
++#include <stdarg.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <xkbcommon/xkbcommon.h>
++#include "input/input_internal.h"
++#include "shl/hook.h"
++#include "shl/misc.h"
++
++static unsigned long held[2][(KEY_CNT + LONG_BIT - 1) / LONG_BIT];
++static unsigned int queries;
++
++int __wrap_ioctl(int fd, unsigned long request, ...)
++{
++	va_list ap;
++	void *keys;
++
++	assert(fd == 100 || fd == 101);
++	assert(request == EVIOCGKEY(sizeof(held[0])));
++	va_start(ap, request);
++	keys = va_arg(ap, void *);
++	va_end(ap);
++	memcpy(keys, held[fd - 100], sizeof(held[0]));
++	++queries;
++	return 0;
++}
++
++static void hold(unsigned int dev, unsigned int code)
++{
++	held[dev][code / LONG_BIT] |= 1UL << (code % LONG_BIT);
++}
++
++static bool active(struct input *input, const char *mod)
++{
++	return xkb_state_mod_name_is_active(input->state, mod, XKB_STATE_MODS_EFFECTIVE) > 0;
++}
++
++int main(void)
++{
++	struct input input = { .repeat_rate = 50, .repeat_delay = 250 };
++	struct input_dev dev[2] = {0};
++
++	dlist_init(&input.devices);
++	assert(ev_eloop_new(&input.eloop) == 0);
++	assert(shl_hook_new(&input.key_hook) == 0);
++	assert(uxkb_layout_init(&input, "pc105", "us", "", "", NULL) == 0);
++	for (unsigned int i = 0; i < 2; ++i) {
++		dev[i].input = &input;
++		dev[i].initialized = true;
++		dev[i].rfd = 100 + i;
++		dev[i].capabilities = DEVICE_HAS_KEYS;
++		assert(uxkb_dev_init(&dev[i]) == 0);
++		dlist_link_tail(&input.devices, &dev[i].list);
++	}
++
++	/* Wake-up and releases must not sample the outgoing VT's grabbed keys. */
++	hold(0, KEY_LEFTALT);
++	hold(1, KEY_LEFTCTRL);
++	uxkb_wake_up(&input);
++	assert(queries == 0 && input.sync_mods_pending);
++	uxkb_dev_process(&dev[0], 0, KEY_F2);
++	assert(queries == 0 && input.sync_mods_pending);
++	uxkb_dev_process(&dev[0], 1, KEY_F3);
++	assert(queries == 2 && !input.sync_mods_pending);
++	assert((dev[0].event.mods & (SHL_ALT_MASK | SHL_CONTROL_MASK)) ==
++	       (SHL_ALT_MASK | SHL_CONTROL_MASK));
++	uxkb_dev_process(&dev[0], 0, KEY_F3);
++	uxkb_dev_process(&dev[0], 0, KEY_LEFTALT);
++	uxkb_dev_process(&dev[1], 0, KEY_LEFTCTRL);
++	assert(!active(&input, XKB_MOD_NAME_ALT));
++	assert(!active(&input, XKB_MOD_NAME_CTRL));
++
++	/* Both devices report Shift, but the shared state receives one key down.
++	 * Translation of the very first letter must already see that Shift. */
++	memset(held, 0, sizeof(held));
++	hold(0, KEY_LEFTSHIFT);
++	hold(1, KEY_LEFTSHIFT);
++	uxkb_wake_up(&input);
++	uxkb_dev_process(&dev[0], 1, KEY_A);
++	assert(dev[0].event.keysyms[0] == XKB_KEY_A);
++	uxkb_dev_process(&dev[0], 0, KEY_A);
++	uxkb_dev_process(&dev[0], 0, KEY_LEFTSHIFT);
++	assert(!active(&input, XKB_MOD_NAME_SHIFT));
++
++	/* If the first press is itself a modifier, do not double its down count. */
++	uxkb_wake_up(&input);
++	uxkb_dev_process(&dev[0], 1, KEY_LEFTSHIFT);
++	uxkb_dev_process(&dev[0], 0, KEY_LEFTSHIFT);
++	assert(!active(&input, XKB_MOD_NAME_SHIFT));
++
++	for (unsigned int i = 0; i < 2; ++i) {
++		uxkb_dev_destroy(&dev[i]);
++		free(dev[i].event.keysyms);
++		free(dev[i].event.codepoints);
++		free(dev[i].repeat_event.keysyms);
++		free(dev[i].repeat_event.codepoints);
++	}
++	uxkb_layout_destroy(&input);
++	shl_hook_free(input.key_hook);
++	ev_eloop_unref(input.eloop);
++	return 0;
++}
