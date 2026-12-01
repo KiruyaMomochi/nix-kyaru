@@ -42,11 +42,11 @@
   hardware.graphics.enable = true;
   hardware.bluetooth.enable = true;
 
-  # Keep the integrated UVC camera (2ef4:5820) out of 2s USB autosuspend loops;
-  # repeated resets trigger an AMD-Vi IO_PAGE_FAULT that kills xhci_hcd 0000:c7:00.0
-  # along with the internal keyboard, touchpad, and Bluetooth on the same controller.
+  # Disable the internal camera port (0000:c7:00.0 port 4) by default for zero power draw
+  # and uninterrupted D3cold sleep, avoiding 2ef4:5820 hinge-cable/reset flapping that kills
+  # the shared xHCI controller (keyboard, touchpad, Bluetooth). Toggle live with `camera on|off`.
   services.udev.extraRules = ''
-    ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="2ef4", ATTR{idProduct}=="5820", ATTR{power/control}="on"
+    ACTION=="add", SUBSYSTEM=="usb", KERNEL=="*-0:1.0", KERNELS=="0000:c7:00.0", RUN+="${pkgs.runtimeShell} -c 'for f in /sys%p/usb*-port4/disable; do echo 1 > \"$f\"; done'"
   '';
 
   # Pinned to what the installer assigned, so other modules can refer to it.
@@ -56,7 +56,18 @@
   ];
 
   time.timeZone = "Asia/Taipei";
-  environment.systemPackages = with pkgs; [ nushell ];
+  environment.systemPackages = [
+    pkgs.nushell
+    (pkgs.writeShellScriptBin "camera" ''
+      set -euo pipefail
+      port=(/sys/devices/pci0000:00/0000:00:08.3/0000:c7:00.0/usb*/*-0:1.0/usb*-port4/disable)
+      case "''${1:-status}" in
+        on)  echo 0 | sudo tee "''${port[0]}" >/dev/null && echo "camera: enabled" ;;
+        off) echo 1 | sudo tee "''${port[0]}" >/dev/null && echo "camera: disabled (0mW)" ;;
+        *)   [ "$(cat "''${port[0]}")" = "1" ] && echo "camera: off" || echo "camera: on" ;;
+      esac
+    '')
+  ];
   programs.kdeconnect.enable = true;
 
   programs.steam = {
