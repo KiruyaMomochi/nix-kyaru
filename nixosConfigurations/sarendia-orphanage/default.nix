@@ -45,9 +45,18 @@
   # Disable the internal camera port (0000:c7:00.0 port 4) by default for zero power draw
   # and uninterrupted D3cold sleep, avoiding 2ef4:5820 hinge-cable/reset flapping that kills
   # the shared xHCI controller (keyboard, touchpad, Bluetooth). Toggle live with `camera on|off`.
-  services.udev.extraRules = ''
-    ACTION=="add", SUBSYSTEM=="usb", KERNEL=="*-0:1.0", KERNELS=="0000:c7:00.0", RUN+="${pkgs.runtimeShell} -c 'for f in /sys%p/usb*-port4/disable; do echo 1 > \"$f\"; done'"
-  '';
+  services.udev.extraRules =
+    let
+      disableCameraPort = pkgs.writeShellScript "saren-disable-camera-port" ''
+        for f in "$1"/usb*-port4/disable; do
+          [ -w "$f" ] && echo 1 > "$f"
+        done
+        exit 0
+      '';
+    in
+    ''
+      ACTION=="add", SUBSYSTEM=="usb", KERNEL=="*-0:1.0", KERNELS=="0000:c7:00.0", RUN+="${disableCameraPort} /sys%p"
+    '';
 
   # Pinned to what the installer assigned, so other modules can refer to it.
   users.users.kyaru.uid = 1000;
