@@ -232,27 +232,27 @@ def cmd_check(gh: GitHubClient, *, run_bfr: bool) -> int:
             return name, f"ERR: {e}"
 
     def chk_greptime():
-        cur = read_ver("packages/greptimedb/default.nix")
-        cur_bin = read_ver("packages/greptimedb-bin/default.nix")
+        cur = read_ver("packages/greptimedb/package.nix")
+        cur_bin = read_ver("packages/greptimedb-bin/package.nix")
         tag, date = gh.latest_release("GreptimeTeam/greptimedb")
         up = tag.lstrip("v")
         note = "" if cur == cur_bin else f" (bin={cur_bin})"
         return f"ok ({cur}{note})" if cur == up and cur_bin == up else f"UPDATE {cur}{note} -> {up} ({date})"
 
     def chk_grafana():
-        cur = read_ver("packages/greptimedb-grafana-datasource/default.nix")
+        cur = read_ver("packages/greptimedb-grafana-datasource/package.nix")
         tag, date = gh.latest_release("GreptimeTeam/greptimedb-grafana-datasource")
         up = tag.lstrip("v")
         return f"ok ({cur})" if cur == up else f"UPDATE {cur} -> {up} ({date})"
 
     def chk_shadowquic():
-        cur = read_ver("packages/shadowquic/default.nix")
+        cur = read_ver("packages/shadowquic/package.nix")
         tag, date = gh.latest_release("spongebob888/shadowquic")
         up = tag.lstrip("v")
         return f"ok ({cur})" if cur == up else f"UPDATE {cur} -> {up} ({date})"
 
     def chk_caddy():
-        txt = (ROOT / "packages/caddy-naive/default.nix").read_text()
+        txt = (ROOT / "packages/caddy-naive/package.nix").read_text()
         m = re.search(r"forwardproxy@(v0\.0\.0-\d{14}-([0-9a-f]+))", txt)
         cur_pseudo = m.group(1) if m else "?"
         cur_sha = m.group(2) if m else ""
@@ -264,12 +264,12 @@ def cmd_check(gh: GitHubClient, *, run_bfr: bool) -> int:
         return f"UPDATE {cur_pseudo} -> {up}"
 
     def chk_lmod():
-        cur = read_ver("packages/lmod/default.nix", LMOD_VER_RE)
+        cur = read_ver("packages/lmod/package.nix", LMOD_VER_RE)
         up = gh.latest_semver_tag("TACC/Lmod").lstrip("v")
         return f"ok ({cur})" if cur == up else f"UPDATE {cur} -> {up}"
 
     def chk_maple():
-        cur = read_ver("packages/maple-mono-nf-tc/default.nix")
+        cur = read_ver("packages/maple-mono-nf-tc/package.nix")
         tag, date = gh.latest_release("subframe7536/maple-font", include_prerelease=True)
         up = tag.lstrip("v")
         return f"ok ({cur})" if cur == up else f"UPDATE {cur} -> {up} ({date})"
@@ -280,7 +280,7 @@ def cmd_check(gh: GitHubClient, *, run_bfr: bool) -> int:
         return f"ok ({cur[:10]})" if sha.startswith(cur) else f"UPDATE {cur[:10]} -> {sha[:10]} ({date_iso[:10]})"
 
     def chk_ddcci():
-        cur = read_ver("packages/ddcci-plasmoid/default.nix", r'rev\s*=\s*"([0-9a-f]+)"')
+        cur = read_ver("packages/ddcci-plasmoid/package.nix", r'rev\s*=\s*"([0-9a-f]+)"')
         tags = gh.get("https://api.github.com/repos/davidhi7/ddcci-plasmoid/tags?per_page=5")
         kf6 = next((t for t in tags if "kf6" in t["name"]), tags[0])
         up = kf6["commit"]["sha"]
@@ -293,7 +293,7 @@ def cmd_check(gh: GitHubClient, *, run_bfr: bool) -> int:
         ("caddy-naive", chk_caddy),
         ("lmod", chk_lmod),
         ("maple-mono-nf-tc", chk_maple),
-        ("ftfp-proxy", lambda: chk_commit_pkg("packages/ftfp-proxy/default.nix", "pccr10001/ftfp_proxy")),
+        ("ftfp-proxy", lambda: chk_commit_pkg("packages/ftfp-proxy/package.nix", "pccr10001/ftfp_proxy")),
         ("ddcci-plasmoid", chk_ddcci),
     ]
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
@@ -324,7 +324,7 @@ def cmd_check(gh: GitHubClient, *, run_bfr: bool) -> int:
 
 
 def update_greptimedb_bin(gh: GitHubClient, env: dict[str, str], target_ver: str | None = None) -> bool:
-    p = ROOT / "packages/greptimedb-bin/default.nix"
+    p = ROOT / "packages/greptimedb-bin/package.nix"
     txt = p.read_text()
     cur = re.search(r'version\s*=\s*"([^"]+)"', txt).group(1)
     if not target_ver:
@@ -348,7 +348,7 @@ def update_greptimedb(gh: GitHubClient, env: dict[str, str]) -> bool:
     target_ver = tag.lstrip("v")
     changed_bin = update_greptimedb_bin(gh, env, target_ver=target_ver)
 
-    p = ROOT / "packages/greptimedb/default.nix"
+    p = ROOT / "packages/greptimedb/package.nix"
     txt = p.read_text()
     cur = re.search(r'version\s*=\s*"([^"]+)"', txt).group(1)
     if cur == target_ver:
@@ -449,7 +449,7 @@ def update_greptimedb(gh: GitHubClient, env: dict[str, str]) -> bool:
 
 
 def update_shadowquic(gh: GitHubClient, env: dict[str, str]) -> bool:
-    p = ROOT / "packages/shadowquic/default.nix"
+    p = ROOT / "packages/shadowquic/package.nix"
     txt = p.read_text()
     cur = re.search(r'version\s*=\s*"([^"]+)"', txt).group(1)
     tag, _ = gh.latest_release("spongebob888/shadowquic")
@@ -477,7 +477,7 @@ def update_shadowquic(gh: GitHubClient, env: dict[str, str]) -> bool:
 
 
 def update_caddy_naive(gh: GitHubClient, env: dict[str, str]) -> bool:
-    p = ROOT / "packages/caddy-naive/default.nix"
+    p = ROOT / "packages/caddy-naive/package.nix"
     txt = p.read_text()
     m = re.search(r"forwardproxy@(v0\.0\.0-\d{14}-[0-9a-f]+)", txt)
     cur = m.group(1) if m else "?"
@@ -505,7 +505,7 @@ def update_caddy_naive(gh: GitHubClient, env: dict[str, str]) -> bool:
 
 
 def update_lmod(gh: GitHubClient, env: dict[str, str]) -> bool:
-    p = ROOT / "packages/lmod/default.nix"
+    p = ROOT / "packages/lmod/package.nix"
     txt = p.read_text()
     m = re.search(LMOD_VER_RE, txt, re.MULTILINE)
     if not m:
@@ -526,7 +526,7 @@ def update_lmod(gh: GitHubClient, env: dict[str, str]) -> bool:
 
 
 def update_greptimedb_grafana(gh: GitHubClient, env: dict[str, str]) -> bool:
-    p = ROOT / "packages/greptimedb-grafana-datasource/default.nix"
+    p = ROOT / "packages/greptimedb-grafana-datasource/package.nix"
     txt = p.read_text()
     cur = re.search(r'version\s*=\s*"([^"]+)"', txt).group(1)
     tag, _ = gh.latest_release("GreptimeTeam/greptimedb-grafana-datasource")
