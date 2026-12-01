@@ -1,0 +1,34 @@
+--- a/src/terminal.c
++++ b/src/terminal.c
+@@ -969,7 +969,6 @@ static void input_event(struct input *input, struct input_key_event *ev, void *d
+ 
+ 	// reset mouse selection on keypress
+ 	tsm_screen_selection_reset(term->console);
+-	kmscon_asciinema_stop(term->asciinema);
+ 	term->cursor_blinking = false;
+ 	ev_timer_update(term->blink_cursor, &blink_interval);
+ 
+@@ -1025,6 +1024,7 @@ static void input_event(struct input *input, struct input_key_event *ev, void *d
+ 	}
+ 
+ 	if (kmscon_ime_handle_key(term->ime, ev, kmscon_pty_is_password_prompt(term->pty))) {
++		kmscon_asciinema_stop(term->asciinema);
+ 		ev->handled = true;
+ 		return;
+ 	}
+@@ -1439,12 +1439,14 @@ static void write_event(struct tsm_vte *vte, const char *u8, size_t len, void *d
+ {
+ 	struct kmscon_terminal *term = data;
+ 
++	kmscon_asciinema_stop(term->asciinema);
+ 	kmscon_pty_write(term->pty, u8, len);
+ }
+ 
+ static void ime_commit_event(const char *u8, size_t len, void *data)
+ {
+ 	struct kmscon_terminal *term = data;
+ 
++	kmscon_asciinema_stop(term->asciinema);
+ 	kmscon_pty_write(term->pty, u8, len);
+ 	tsm_screen_sb_reset(term->console);
+ }

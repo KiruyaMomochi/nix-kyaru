@@ -52,7 +52,7 @@ in
     systemd.services.machine-theme = {
       description = "Generate live machine theme";
       wantedBy = [ "multi-user.target" ];
-      before = [ "getty.target" "kmsconvt@.service" ];
+      before = [ "getty.target" ];
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;

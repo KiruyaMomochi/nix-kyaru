@@ -49,6 +49,7 @@ kmscon.overrideAttrs (old: {
     ./braille-blocks.patch
     ./vt-sync-mods.patch
     ./padding.patch
+    ./asciinema-input.patch
     ./test-fixture.patch
   ];
 

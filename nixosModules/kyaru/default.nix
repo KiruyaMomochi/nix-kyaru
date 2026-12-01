@@ -66,6 +66,7 @@ in
         htop
         wget
         curl
+        jq
         nftables
       ]
       ++ (

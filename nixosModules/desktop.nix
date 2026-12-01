@@ -235,7 +235,7 @@ in
             (mkIf config.kyaru.theme.enable (mkAfter "--configdir /run/machine-theme/kmscon/%I"))
           ];
           config = {
-            hwaccel = mkDefault true;
+            hwaccel = mkDefault false;
             ime = mkDefault true;
             font-name = mkDefault "Maple Mono NF TC";
           };

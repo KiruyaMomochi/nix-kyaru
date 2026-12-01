@@ -80,18 +80,26 @@ def palette(primary, accent):
         colors[name] = rgb((0.70, 0.105, h))
         colors['light-' + name] = rgb((0.82, 0.085, h))
     rooms = {}
+    center_h = hue_mix(a[2], p[2], 0.5)
+    # Direction follows accent -> primary so warm machines warm up across VTs and cool machines deepen.
+    step_sign = 1.0 if ((p[2] - a[2] + 540) % 360 - 180) >= 0 else -1.0
+    room_c = max(0.112, min(0.145, max(p[1], a[1]) * 1.15))
     for n in range(1, 13):
-        t = (n - 1) / 11
-        h = hue_mix(a[2], p[2], 0.20 + 0.65*t)
-        bg = rgb((0.185, 0.016, (shadow - 12 + 24*t) % 360))
+        slot = 0 if n == 1 else (n - 2) % 5
+        cycle = 0 if n < 7 else 1
+        # 5 distinct rooms (~24 deg hue step each across a 96 deg arc around the machine's chord)
+        offset = (-48.0 + 24.0 * slot + 10.0 * cycle) * step_sign
+        h = (center_h + offset) % 360
+        bg_h = hue_mix(h, 305.0, 0.42)
+        bg = rgb((0.185, 0.019, bg_h))
         rooms[f'tty{n}'] = {
             'vtIndex': n, 'bg': bg, 'fg': colors['foreground'],
-            'c_left': rgb((0.77, 0.10, (h-20) % 360)),
-            'c_mid': rgb((0.78, 0.095, h)),
-            'c_right': rgb((0.76, 0.10, (h+22) % 360)),
-            'vt_col': rgb((0.73, 0.09, h)),
-            'dim_col': rgb((0.49, 0.055, h)),
-            'login_col': rgb((0.77, 0.045, h)),
+            'c_left': rgb((0.77, room_c, (h - 22) % 360)),
+            'c_mid': rgb((0.79, room_c * 0.96, h)),
+            'c_right': rgb((0.76, room_c, (h + 24) % 360)),
+            'vt_col': rgb((0.75, room_c * 0.92, h)),
+            'dim_col': rgb((0.50, room_c * 0.55, h)),
+            'login_col': rgb((0.78, room_c * 0.45, h)),
         }
     return colors, rooms
 
