@@ -14,15 +14,13 @@ in
       in
       {
         inherit (fenixApplied) fenix;
-        kyaru = (mkPackages final) // {
-          hermes-agent = final.callPackage ../packages/hermes-agent { inherit inputs; };
-        };
+        kyaru = mkPackages final;
         # nix = prev.nix.overrideAttrs (old: {
         #   buildInputs = (old.buildInputs or [ ]) ++ [ final.aws-sdk-cpp ];
         # });
         slirp4netns = prev.slirp4netns.overrideAttrs (oldAttrs: {
           patches = (oldAttrs.patches or [ ]) ++ [
-            ../packages/slirp4netns.patch
+            ./patches/slirp4netns.patch
           ];
         });
         singularity = prev.singularity.override ({
@@ -30,7 +28,7 @@ in
         });
         d2 = prev.d2.overrideAttrs (old: {
           patches = (old.patches or [ ]) ++ [
-            ../packages/d2-ascii-cjk-scale.patch
+            ./patches/d2-ascii-cjk-scale.patch
           ];
         });
         nushell = prev.nushell.overrideAttrs (old: {
@@ -64,7 +62,7 @@ in
             # making dismissed virtual keyboards pop back up on resize or scroll.
             kwin = kprev.kwin.overrideAttrs (old: {
               patches = (old.patches or [ ]) ++ [
-                ../packages/kwin-textinput-v3-reenable.patch
+                ./patches/kwin-textinput-v3-reenable.patch
               ];
             });
           }

@@ -1,6 +1,6 @@
 { config, lib, inputs, ... }:
 let
-  mkNoCuda = system: inputs.self.lib.packages.mkPkgsNoCuda inputs.nixpkgs system;
+  mkNoCuda = system: inputs.self.lib.packages.pkgsNoCuda.${system};
 in
 {
   options.kyaru.enableNoCudaOverlay = lib.mkOption {

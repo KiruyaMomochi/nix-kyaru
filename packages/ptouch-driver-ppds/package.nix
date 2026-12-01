@@ -6,11 +6,8 @@
 , psutils
 , foomatic-db-engine
 , patchPpdFilesHook
-, callPackage # TODO: ptouch-driver
+, ptouch-driver
 }:
-let 
-  ptouch-driver = callPackage ../ptouch-driver {};
-in
 # TODO: some dependencies are not required.
 stdenv.mkDerivation rec {
   pname = "ptouch-ppds";

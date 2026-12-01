@@ -14,7 +14,7 @@ let
   # sibling source_*.py modules at runtime.
   pollerSrc = pkgs.runCommand "hardware-poller-src" { } ''
     mkdir -p $out
-    cp ${./hardware-poller}/*.py $out/
+    cp ${./.}/*.py $out/
   '';
 
   # --- Redfish source ---

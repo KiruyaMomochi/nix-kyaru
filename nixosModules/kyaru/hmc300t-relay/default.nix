@@ -14,7 +14,7 @@ let
 
   relaySrc = pkgs.runCommand "hmc300t-relay-src" { } ''
     mkdir -p $out
-    cp ${./hmc300t-relay}/*.py $out/
+    cp ${./.}/*.py $out/
   '';
 
   devicesFile = pkgs.writeText "hmc300t-devices.json" (builtins.toJSON cfg.devices);

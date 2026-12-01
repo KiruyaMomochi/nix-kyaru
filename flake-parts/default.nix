@@ -13,8 +13,8 @@ in
 {
   flake = {
     nixosModules = loadTree { src = ../nixosModules; };
-    homeModules = loadTree { src = ../homeModules; collapseDefaults = true; };
-    lib = library;
+    homeModules = loadTree { src = ../homeModules; };
+    lib = library // { inherit loadTree; };
     templates = import ../templates;
     patches = import ../patches.nix;
   };

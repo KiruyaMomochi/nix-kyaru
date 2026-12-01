@@ -10,20 +10,20 @@
     let
       inherit (lib.attrsets) mapAttrs recursiveUpdate;
       inherit (lib.lists) foldl;
-      inherit (lib.kyaru.modules) mapModulesRecursive;
+      inherit (lib) loadTree;
 
       mkPkgs = pkgs: system: import pkgs {
         inherit system;
         config = import ./nixpkgs-config.nix;
       };
-      lib = nix-kyaru.lib;
+      lib = nixpkgs.lib // nix-kyaru.lib;
       recursiveUpdateAll = foldl recursiveUpdate { };
     in
     nix-kyaru.outputs // {
       # https://determinate.systems/posts/extending-nixos-configurations
       nixosConfigurations =
         let
-          hosts = mapModulesRecursive ./hosts import;
+          hosts = loadTree { src = ./hosts; };
         in
         mapAttrs
           (

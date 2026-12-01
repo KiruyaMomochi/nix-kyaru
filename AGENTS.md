@@ -6,7 +6,7 @@ The user (Kyaru) uses it to manage multiple NixOS hosts (laptops, VPS) and Home 
 
 ## Project Structure & Architecture
 
-Directories are discovered automatically by `load-tree.nix` (a small in-repo loader). Files or directories starting with `_` are skipped; a `foo.nix` next to a `foo/` directory is an error.
+Directories are discovered automatically by `load-tree.nix` (for modules and configs) and `lib.filesystem.packagesFromDirectoryRecursive` (for packages). Files or directories starting with `_` are skipped; a single-file module is `<name>.nix`, while a module with companion scripts or assets lives in `<name>/default.nix`.
 
 - **`flake.nix`**: Entry point. Minimal. Delegates to `flake-parts`.
 - **`flake-parts/`**: Flake outputs.
@@ -45,5 +45,5 @@ Directories are discovered automatically by `load-tree.nix` (a small in-repo loa
   3. `git add` them; `flake-parts/nixosConfigurations.nix` picks the directory up automatically. Host secrets go in `../nix-kyaru-secret/hosts/<hostname>.nix`.
 
 - **Adding a package**:
-  1. Add it to `packages/<package-name>/default.nix`.
-  2. `git add` it; `lib/packages.nix` collects it into `packages.<system>`.
+  1. Add it to `packages/<package-name>/package.nix` (`inputs` and sibling packages are available in `callPackage` scope).
+  2. `git add` it; `lib/packages.nix` collects it into `packages.<system>` and `pkgs.kyaru.<package-name>`.

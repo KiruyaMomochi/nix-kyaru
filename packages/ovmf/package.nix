@@ -1,4 +1,5 @@
 { OVMFFull
+, OVMF
 , edk2
 }:
 let
@@ -26,11 +27,12 @@ let
       '';
     });
 in
-(OVMFFull.override
-{
-  edk2 = edk2Patched;
-  # Disable systemManagementModeRequired as legacy gvt-d require i440fx
-  # However, i440fx does not support SMM
-  # This may affect S3 suspend, but it's not a big issue for our virtual environment
-  systemManagementModeRequired = false;
+(OVMFFull.override {
+  OVMF = OVMF.override {
+    edk2 = edk2Patched;
+    # Disable systemManagementModeRequired as legacy gvt-d require i440fx
+    # However, i440fx does not support SMM
+    # This may affect S3 suspend, but it's not a big issue for our virtual environment
+    systemManagementModeRequired = false;
+  };
 })

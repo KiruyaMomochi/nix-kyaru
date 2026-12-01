@@ -20,16 +20,10 @@ in
     inputs.nixos-wsl.nixosModules.wsl
     ./no-cuda-apps.nix
     ./vps.nix
-    ../container.nix
-    ../dendrite.nix
-    ../desktop.nix
-    ../hysteria.nix
-    ../networking.nix
-    ../vlmcsd.nix
     ./opentelemetry.nix
     ./greptimedb.nix
-    ./hardware-poller.nix
-    ./hmc300t-relay.nix
+    ./hardware-poller
+    ./hmc300t-relay
     ./focaltech-fingerprint.nix
   ];
 

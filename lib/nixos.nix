@@ -66,9 +66,8 @@ in
           nixpkgs.overlays = inputs.self.lib.packages.defaultOverlays;
           networking.hostName = mkDefault hostname;
         }
-        ../nixosModules/kyaru/default.nix
         config
-      ];
+      ] ++ (lib.attrValues inputs.self.nixosModules);
     };
 
   # Common logic for loading hosts from nixosConfigurations directory
