@@ -1,0 +1,13 @@
+{
+  "release": "v159.0-beta.43",
+  "sources": {
+    "x86_64-linux": {
+      "version": "159.0-beta.43",
+      "hash": "sha256-os+7GqJLHRXlnVVzhxTg3CMQ8iocM1sX69F9xApA72A="
+    },
+    "aarch64-linux": {
+      "version": "159.0-beta.43",
+      "hash": "sha256-/N0jmZipK6QWeSgOCcRK8nPEiGIrHgDA1yxUmqInHyI="
+    }
+  }
+}

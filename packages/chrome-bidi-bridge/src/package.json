@@ -1,0 +1,13 @@
+{
+  "name": "chrome-bidi-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "chrome-bidi-bridge": "index.js"
+  },
+  "dependencies": {
+    "chromium-bidi": "160.0.8195-0",
+    "ws": "8.23.1"
+  }
+}
