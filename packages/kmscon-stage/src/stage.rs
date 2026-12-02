@@ -3,6 +3,10 @@ use crate::common::{
     monotonic_sec, read_power_status, smoothstepd, smoothstepf, PoseSet, PowerStatus, Rgb,
     RoomPalette, SkyEmber, ThemeData,
 };
+use crate::constellation::{
+    apply_probe_results, is_vt_active_on_console, CompanionStar, ConstellationBook,
+    ConstellationWatcher, PeerVia, DEFAULT_DROP_PORT,
+};
 use crate::greetd::{
     handoff_exit_outer_kmscon, load_wayland_desktop_session, make_nushell_target, GreetdClient,
     SessionKind, SessionTarget,
@@ -28,6 +32,35 @@ extern "C" fn on_sigwinch(_sig: c_int) {
 
 extern "C" fn on_sigterm(_sig: c_int) {
     GOT_SIGTERM.store(true, Ordering::SeqCst);
+}
+
+#[inline]
+pub fn char_display_width(ch: char) -> usize {
+    let u = ch as u32;
+    if u == 0 {
+        return 0;
+    }
+    if (0x1100..=0x115F).contains(&u)
+        || (0x2E80..=0x303E).contains(&u)
+        || (0x3040..=0x33BF).contains(&u)
+        || (0x3400..=0x4DBF).contains(&u)
+        || (0x4E00..=0xA4CF).contains(&u)
+        || (0xAC00..=0xD7A3).contains(&u)
+        || (0xF900..=0xFAFF).contains(&u)
+        || (0xFE30..=0xFE6F).contains(&u)
+        || (0xFF01..=0xFF60).contains(&u)
+        || (0xFFE0..=0xFFE6).contains(&u)
+        || (0x1F300..=0x1FAFF).contains(&u)
+    {
+        2
+    } else {
+        1
+    }
+}
+
+#[inline]
+pub fn str_display_width(s: &str) -> usize {
+    s.chars().map(char_display_width).sum()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,6 +141,30 @@ impl CellCanvas {
         }
     }
 
+    fn clear_split_wide(row_arr: &mut [Cell], idx: usize, default_bg: Rgb) {
+        let cols = row_arr.len();
+        if idx >= cols {
+            return;
+        }
+        if row_arr[idx].ch == '\0' && idx > 0 {
+            row_arr[idx - 1] = Cell {
+                ch: ' ',
+                fg: row_arr[idx - 1].fg,
+                bg: default_bg,
+                bold: false,
+            };
+        }
+        if char_display_width(row_arr[idx].ch) == 2 && idx + 1 < cols && row_arr[idx + 1].ch == '\0'
+        {
+            row_arr[idx + 1] = Cell {
+                ch: ' ',
+                fg: row_arr[idx + 1].fg,
+                bg: default_bg,
+                bold: false,
+            };
+        }
+    }
+
     pub fn put_char(
         &mut self,
         col: isize,
@@ -117,11 +174,37 @@ impl CellCanvas {
         bg: Option<Rgb>,
         bold: bool,
     ) {
-        if row >= 0 && (row as usize) < self.rows && col >= 0 && (col as usize) < self.cols {
-            self.cur[row as usize][col as usize] = Cell {
+        if row < 0 || (row as usize) >= self.rows || col < 0 || (col as usize) >= self.cols {
+            return;
+        }
+        let eff_bg = bg.unwrap_or(self.default_bg);
+        let row_arr = &mut self.cur[row as usize];
+        let ucol = col as usize;
+        let w = char_display_width(ch);
+        if w == 2 {
+            if ucol + 1 >= self.cols {
+                return;
+            }
+            Self::clear_split_wide(row_arr, ucol, self.default_bg);
+            Self::clear_split_wide(row_arr, ucol + 1, self.default_bg);
+            row_arr[ucol] = Cell {
                 ch,
                 fg,
-                bg: bg.unwrap_or(self.default_bg),
+                bg: eff_bg,
+                bold,
+            };
+            row_arr[ucol + 1] = Cell {
+                ch: '\0',
+                fg,
+                bg: eff_bg,
+                bold,
+            };
+        } else if w == 1 {
+            Self::clear_split_wide(row_arr, ucol, self.default_bg);
+            row_arr[ucol] = Cell {
+                ch,
+                fg,
+                bg: eff_bg,
                 bold,
             };
         }
@@ -139,22 +222,19 @@ impl CellCanvas {
         if row < 0 || (row as usize) >= self.rows {
             return;
         }
-        let eff_bg = bg.unwrap_or(self.default_bg);
-        let row_arr = &mut self.cur[row as usize];
-        for (i, ch) in text.chars().enumerate() {
-            let c = col + i as isize;
-            if c < 0 {
+        let mut cur_col = col;
+        for ch in text.chars() {
+            let w = char_display_width(ch);
+            if w == 0 {
                 continue;
             }
-            if (c as usize) >= self.cols {
+            if cur_col >= self.cols as isize {
                 break;
             }
-            row_arr[c as usize] = Cell {
-                ch,
-                fg,
-                bg: eff_bg,
-                bold,
-            };
+            if cur_col >= 0 {
+                self.put_char(cur_col, row, ch, fg, bg, bold);
+            }
+            cur_col += w as isize;
         }
     }
 
@@ -180,14 +260,16 @@ impl CellCanvas {
             color
         };
 
-        let existing = self.cur[row as usize][col as usize];
+        let ucol = col as usize;
+        let existing = self.cur[row as usize][ucol];
         let code = existing.ch as u32;
         if (0x2801..=0x28ff).contains(&code) && existing.bg == eff_bg {
             bits |= (code - 0x2800) as u8;
             fg = lerp_rgb(existing.fg, fg, 0.65);
         }
         if let Some(ch) = char::from_u32(0x2800 + (bits as u32)) {
-            self.cur[row as usize][col as usize] = Cell {
+            Self::clear_split_wide(&mut self.cur[row as usize], ucol, self.default_bg);
+            self.cur[row as usize][ucol] = Cell {
                 ch,
                 fg,
                 bg: eff_bg,
@@ -242,10 +324,20 @@ impl CellCanvas {
                     c += 1;
                     continue;
                 }
+                if self.cur[r][c].ch == '\0' && c > 0 {
+                    c -= 1;
+                    self.prev[r][c] = None;
+                }
                 out.push_str(&format!("\x1b[{};{}H", r + 1, c + 1));
-                while c < self.cols && self.prev[r][c] != Some(self.cur[r][c]) {
+                while c < self.cols
+                    && (self.prev[r][c] != Some(self.cur[r][c]) || self.cur[r][c].ch == '\0')
+                {
                     let cell = self.cur[r][c];
                     self.prev[r][c] = Some(cell);
+                    if cell.ch == '\0' {
+                        c += 1;
+                        continue;
+                    }
 
                     let mut need_semi = false;
                     let change_bold = cur_bold != Some(cell.bold);
@@ -485,6 +577,8 @@ pub struct StageConfig {
     pub oled_battery_black: bool,
     pub libpam_path: Option<String>,
     pub nushell_path: Option<String>,
+    pub peers_file: Option<String>,
+    pub peers_port: Option<u16>,
     #[serde(default)]
     pub sessions: Vec<GuiSessionEntry>,
 }
@@ -553,6 +647,12 @@ pub struct KmsconStageApp {
     pub failed_items: BTreeMap<String, (i32, String)>,
     pub slow_items: BTreeMap<String, f64>,
     pub sky_embers: Vec<SkyEmber>,
+    pub companion_stars: Vec<CompanionStar>,
+    constellation_watcher: Option<ConstellationWatcher>,
+    pub star_whisper_started: f64,
+    pub star_whisper_until: f64,
+    was_vt_foreground: bool,
+    last_vt_fg_check: f64,
 
     pub theme: ThemeData,
     pub poses: Option<PoseSet>,
@@ -573,6 +673,7 @@ pub struct KmsconStageApp {
     target_hitbox: Option<(usize, usize, usize)>,
     user_hitbox: Option<(usize, usize, usize)>,
     pw_hitbox: Option<(usize, usize, usize)>,
+    constellation_hitbox: Option<(usize, usize, usize, usize)>,
     pending_osc: String,
     pub last_switched_vt: Option<usize>,
     bgrt_signaled: bool,
@@ -699,6 +800,27 @@ impl KmsconStageApp {
             lerp_rgb((0, 0, 0), theme.room_for_vt(vt_num).bg, start_glow as f32)
         };
 
+        let peers_port = cfg.peers_port.unwrap_or(DEFAULT_DROP_PORT);
+        let vt_fg_now = is_vt_active_on_console(vt_name);
+        let (companion_stars, mut constellation_watcher) = cfg
+            .peers_file
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|p| ConstellationBook::load(Path::new(p)).ok())
+            .filter(|book| !book.peers.is_empty())
+            .map(|book| {
+                let stars = CompanionStar::from_specs(&book.peers);
+                let watcher = ConstellationWatcher::spawn(book, peers_port);
+                (stars, Some(watcher))
+            })
+            .unwrap_or_else(|| (Vec::new(), None));
+
+        if vt_fg_now {
+            if let Some(w) = &mut constellation_watcher {
+                w.request_probe(t0, 0.0);
+            }
+        }
+
         Self {
             vt_name: vt_name.to_string(),
             vt_num,
@@ -736,6 +858,12 @@ impl KmsconStageApp {
             failed_items: BTreeMap::new(),
             slow_items: BTreeMap::new(),
             sky_embers: build_sky_embers(68),
+            companion_stars,
+            constellation_watcher,
+            star_whisper_started: 0.0,
+            star_whisper_until: 0.0,
+            was_vt_foreground: vt_fg_now,
+            last_vt_fg_check: t0,
             theme,
             poses,
             pose_cols,
@@ -754,6 +882,7 @@ impl KmsconStageApp {
             target_hitbox: None,
             user_hitbox: None,
             pw_hitbox: None,
+            constellation_hitbox: None,
             pending_osc: String::new(),
             last_switched_vt: None,
             bgrt_signaled: false,
@@ -1019,6 +1148,41 @@ impl KmsconStageApp {
     // Rendering Pipeline
     // ------------------------------------------------------------------------
 
+    pub fn request_constellation_probe(&mut self, now: f64, min_interval_sec: f64) -> bool {
+        if let Some(w) = &mut self.constellation_watcher {
+            return w.request_probe(now, min_interval_sec);
+        }
+        false
+    }
+
+    pub fn poll_constellation(&mut self, now: f64) {
+        if self.constellation_watcher.is_none() {
+            return;
+        }
+        if (now - self.last_vt_fg_check).abs() >= 0.50 {
+            self.last_vt_fg_check = now;
+            let fg = is_vt_active_on_console(&self.vt_name);
+            if fg && !self.was_vt_foreground {
+                let _ = self.request_constellation_probe(now, 3.0);
+            }
+            self.was_vt_foreground = fg;
+        }
+
+        let latest = self
+            .constellation_watcher
+            .as_ref()
+            .and_then(|w| w.drain_latest());
+        if let Some(results) = latest {
+            if apply_probe_results(&mut self.companion_stars, &results, now) {
+                self.star_whisper_started = now;
+                self.star_whisper_until = now + 3.8;
+                if self.failed_items.is_empty() && self.password.is_empty() {
+                    self.relief_smile_until = self.relief_smile_until.max(now + 1.45);
+                }
+            }
+        }
+    }
+
     pub fn render_frame(&mut self, now_opt: Option<f64>) -> Vec<u8> {
         let now = now_opt.unwrap_or_else(monotonic_sec);
         if self.poses.is_none() && (now - self.last_pose_check) > 0.5 {
@@ -1030,6 +1194,7 @@ impl KmsconStageApp {
             }
         }
         self.refresh_power_mode(now, false);
+        self.poll_constellation(now);
 
         let room = self.room_for_vt(self.vt_num);
         let bg = self.current_bg(Some(now));
@@ -1066,6 +1231,8 @@ impl KmsconStageApp {
             rel_t as f32,
             rim_color,
         );
+
+        self.draw_constellation(&room, bg, now, rel_t as f32);
 
         self.draw_exception_tree(&room, rel_t, thought_dots);
 
@@ -1158,9 +1325,202 @@ impl KmsconStageApp {
                     if b_col > min_left_bound {
                         self.canvas
                             .put_text(b_col as isize, 0, &bat_str, bat_col_rgb, None, false);
+                        right_anchor = b_col;
                     }
                 }
             }
+        }
+
+        // Quiet tether indicator when tethered to a companion phone's Wi-Fi hotspot
+        if let Some(hs) = self
+            .companion_stars
+            .iter()
+            .find(|s| s.online && s.via == Some(PeerVia::Hotspot))
+        {
+            let hs_text = match hs.battery_pct {
+                Some(pct) => format!(" {pct}%"),
+                None => format!(" {}", hs.label),
+            };
+            let hs_w = 1 + str_display_width(&hs_text);
+            let hs_col_rgb = match hs.battery_pct {
+                Some(pct) if pct <= 20 => self.theme.err_coral,
+                _ => hs.color,
+            };
+            if right_anchor > hs_w + 2 {
+                let h_col = right_anchor - hs_w - 2;
+                if h_col > min_left_bound {
+                    self.canvas
+                        .put_braille(h_col as isize, 0, 0x36, hs_col_rgb, 0.94, None);
+                    self.canvas.put_text(
+                        (h_col + 1) as isize,
+                        0,
+                        &hs_text,
+                        lerp_rgb(bg, hs_col_rgb, 0.88),
+                        None,
+                        false,
+                    );
+                }
+            }
+        }
+    }
+
+    fn draw_constellation(&mut self, room: &RoomPalette, bg: Rgb, now: f64, rel_t: f32) {
+        self.constellation_hitbox = None;
+        if self.companion_stars.is_empty() || self.canvas.cols < 72 || self.canvas.rows < 12 {
+            return;
+        }
+
+        let cols = self.canvas.cols;
+        let portrait_right_soft = (2 + self.pose_cols).saturating_sub(10);
+        let sky_c0 = (cols.saturating_sub(20)).min(portrait_right_soft.max((cols * 62) / 100));
+        let sky_span = 8.max(cols.saturating_sub(4 + sky_c0));
+        let place_span = 4.max(sky_span.saturating_sub(14));
+        let max_row = if !self.failed_items.is_empty() || !self.slow_items.is_empty() {
+            8.min(self.canvas.rows.saturating_sub(4))
+        } else {
+            12.min(self.canvas.rows.saturating_sub(4))
+        };
+
+        let whisper_alpha = if now < self.star_whisper_until {
+            let fade_in = smoothstepd(0.0, 0.32, now - self.star_whisper_started) as f32;
+            let fade_out = smoothstepd(0.0, 0.72, self.star_whisper_until - now) as f32;
+            fade_in * fade_out
+        } else {
+            0.0
+        };
+
+        let mut min_r = usize::MAX;
+        let mut max_r = 0usize;
+        let mut min_c = usize::MAX;
+        let mut any_online = false;
+
+        for idx in 0..self.companion_stars.len() {
+            let star = self.companion_stars[idx].clone();
+            if !star.online {
+                continue;
+            }
+            let row = star.row.clamp(2, max_row);
+            let col = (sky_c0 + (star.nx * place_span as f32) as usize).min(cols.saturating_sub(3));
+            let since_seen = (now - star.first_seen_at.unwrap_or(now)).max(0.0);
+            let appear = smoothstepd(0.0, 0.65, since_seen) as f32;
+            if appear <= 0.02 {
+                continue;
+            }
+
+            any_online = true;
+            min_r = min_r.min(row);
+            max_r = max_r.max(row);
+            min_c = min_c.min(col);
+
+            let twinkle = 0.74 + 0.26 * (rel_t * 1.85 + star.phase).sin();
+            let nearby = star.via.map(PeerVia::is_nearby).unwrap_or(false);
+
+            if nearby {
+                self.canvas.put_braille(
+                    col as isize,
+                    row as isize,
+                    0x36,
+                    star.color,
+                    appear * twinkle * 0.96,
+                    None,
+                );
+                if col > 0 {
+                    self.canvas.put_braille(
+                        (col - 1) as isize,
+                        row as isize,
+                        0x10,
+                        star.color,
+                        appear * twinkle * 0.42,
+                        None,
+                    );
+                }
+                if col + 1 < cols {
+                    self.canvas.put_braille(
+                        (col + 1) as isize,
+                        row as isize,
+                        0x02,
+                        star.color,
+                        appear * twinkle * 0.42,
+                        None,
+                    );
+                }
+            } else {
+                let core_bits = if (rel_t * 1.15 + star.phase).sin() > -0.35 {
+                    0x36
+                } else {
+                    0x12
+                };
+                self.canvas.put_braille(
+                    col as isize,
+                    row as isize,
+                    core_bits,
+                    star.color,
+                    appear * twinkle * 0.84,
+                    None,
+                );
+                if col > 0 {
+                    self.canvas.put_braille(
+                        (col - 1) as isize,
+                        row as isize,
+                        0x10,
+                        star.color,
+                        appear * twinkle * 0.25,
+                        None,
+                    );
+                }
+            }
+
+            if whisper_alpha > 0.03 {
+                let txt_col = col + 2;
+                let name_w = str_display_width(&star.label);
+                if txt_col + name_w < cols {
+                    let k = whisper_alpha * appear;
+                    let name_rgb = lerp_rgb(bg, star.color, k * 0.92);
+                    self.canvas.put_text(
+                        txt_col as isize,
+                        row as isize,
+                        &star.label,
+                        name_rgb,
+                        None,
+                        false,
+                    );
+
+                    let mut suffix = String::new();
+                    if let Some(pct) = star.battery_pct {
+                        suffix.push_str(&format!(" {pct}%"));
+                    }
+                    if let Some(vtag) = star.via.and_then(PeerVia::short_tag) {
+                        suffix.push_str(&format!(" · {vtag}"));
+                    }
+                    if !suffix.is_empty() {
+                        let suf_col = txt_col + name_w;
+                        let suf_w = str_display_width(&suffix);
+                        if suf_col + suf_w < cols {
+                            let suf_rgb = match star.battery_pct {
+                                Some(pct) if pct <= 20 => lerp_rgb(bg, self.theme.err_coral, k * 0.88),
+                                _ => lerp_rgb(bg, room.dim_col, k * 0.78),
+                            };
+                            self.canvas.put_text(
+                                suf_col as isize,
+                                row as isize,
+                                &suffix,
+                                suf_rgb,
+                                None,
+                                false,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        if any_online {
+            self.constellation_hitbox = Some((
+                min_r.saturating_sub(1),
+                (max_r + 1).min(self.canvas.rows.saturating_sub(1)),
+                min_c.saturating_sub(2),
+                cols.saturating_sub(1),
+            ));
         }
     }
 
@@ -1678,9 +2038,29 @@ impl KmsconStageApp {
             .status();
     }
 
+    pub fn toggle_star_whisper(&mut self, now: f64) {
+        if now < self.star_whisper_until && now - self.star_whisper_started > 0.35 {
+            self.star_whisper_until = now + 0.35;
+        } else {
+            self.star_whisper_started = now;
+            self.star_whisper_until = now + 4.2;
+            if self.failed_items.is_empty() && self.password.is_empty() {
+                self.relief_smile_until = self.relief_smile_until.max(now + 1.45);
+            }
+        }
+        if is_vt_active_on_console(&self.vt_name) {
+            let _ = self.request_constellation_probe(now, 5.0);
+        }
+    }
+
     pub fn handle_event(&mut self, ev: &InputEvent) -> bool {
         if self.mode == StageMode::DesktopHandoff {
             return false;
+        }
+
+        let now = monotonic_sec();
+        if is_vt_active_on_console(&self.vt_name) {
+            let _ = self.request_constellation_probe(now, 30.0);
         }
 
         match ev {
@@ -1710,6 +2090,18 @@ impl KmsconStageApp {
                             self.switch_vt(vt_i);
                         }
                         return false;
+                    }
+                }
+
+                // Tapping top-right status or companion stars reveals/toggles constellation whisper
+                if self.mode != StageMode::Locked {
+                    if let Some((r0, r1, c0, c1)) = self.constellation_hitbox {
+                        let on_stars = (r0..=r1).contains(&row) && (c0..=c1).contains(&col);
+                        let on_top_right = row == 0 && col >= self.canvas.cols.saturating_sub(28);
+                        if on_stars || on_top_right {
+                            self.toggle_star_whisper(now);
+                            return false;
+                        }
                     }
                 }
 

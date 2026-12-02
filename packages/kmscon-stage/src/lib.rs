@@ -1,4 +1,5 @@
 pub mod common;
+pub mod constellation;
 pub mod dissolve;
 pub mod greetd;
 pub mod pam;
@@ -702,5 +703,148 @@ mod tests {
         assert_eq!(rc, 0);
         assert!(ppm_dir.join("frame_00.ppm").is_file());
         assert!(ppm_dir.join("frame_02.ppm").is_file());
+    }
+
+    #[test]
+    fn test_constellation_continuity_and_wide_cjk() {
+        use crate::constellation::parse_proc_net_route_gateways;
+        use crate::stage::{str_display_width, CellCanvas, InputEvent, PointerAction};
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        // 1) Wide CJK / Katakana cell layout & clean erase
+        assert_eq!(str_display_width("夜櫻"), 4);
+        assert_eq!(str_display_width("プラナ 84%"), 10);
+        let mut cv = CellCanvas::new(40, 16, (16, 12, 20));
+        cv.put_text(4, 2, "夜櫻abc", (217, 136, 161), None, false);
+        // '夜' at 4..5, '櫻' at 6..7, 'a' at 8
+        let diff1 = String::from_utf8(cv.render_diff(((1, 2, 3), (4, 5, 6), (7, 8, 9)), false, ""))
+            .unwrap();
+        assert!(diff1.contains("夜櫻abc"));
+        // Overwrite with ASCII and ensure right-half continuation cells are wiped cleanly
+        cv.clear((16, 12, 20));
+        cv.put_text(4, 2, "x", (220, 220, 220), None, false);
+        let diff2 = String::from_utf8(cv.render_diff(((1, 2, 3), (4, 5, 6), (7, 8, 9)), false, ""))
+            .unwrap();
+        assert!(diff2.contains('x'));
+
+        // 2) Linux /proc/net/route hotspot gateway parser
+        let sample_route = "\
+Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT
+tailscale0\t00000000\t01004064\t0003\t0\t0\t0\t00000000\t0\t0\t0
+wlan0\t00000000\t2B5CA8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0
+wlan0\t005CA8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0
+";
+        let gws = parse_proc_net_route_gateways(sample_route);
+        assert_eq!(gws.len(), 1);
+        assert_eq!(gws[0].0, "wlan0");
+        // On little-endian x86_64/aarch64, 0x2B5CA8C0.to_ne_bytes() == [192, 168, 92, 43]
+        #[cfg(target_endian = "little")]
+        assert_eq!(gws[0].1.to_string(), "192.168.92.43");
+
+        // 3) Live loopback TCP Continuity node mock + Stage companion star & whisper
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            if let Ok((mut sock, _)) = listener.accept() {
+                let mut len_b = [0u8; 4];
+                if sock.read_exact(&mut len_b).is_ok() {
+                    let n = u32::from_be_bytes(len_b) as usize;
+                    let mut buf = vec![0u8; n];
+                    sock.read_exact(&mut buf).unwrap();
+                    let req: Value = serde_json::from_slice(&buf).unwrap();
+                    assert_eq!(req["op"], "ping");
+                    assert_eq!(req["token"], "secret_tok_prana");
+                    let rep = serde_json::to_vec(&json!({
+                        "ok": true,
+                        "peer_id": "pixel10",
+                        "label": "プラナ",
+                        "battery_pct": 84,
+                        "user_active": true
+                    }))
+                    .unwrap();
+                    sock.write_all(&(rep.len() as u32).to_be_bytes()).unwrap();
+                    sock.write_all(&rep).unwrap();
+                    sock.flush().unwrap();
+                }
+            }
+        });
+
+        let tmp = TempDir::new("constellation");
+        let theme_dir = tmp.path().join("theme");
+        write_dummy_theme_and_poses(&theme_dir);
+        let power_dir = tmp.path().join("power");
+        fs::create_dir_all(&power_dir).unwrap();
+
+        let peers_path = tmp.path().join("peers.json");
+        fs::write(
+            &peers_path,
+            serde_json::to_vec(&json!({
+                "self_id": "saren",
+                "self_label": "Saren",
+                "peers": {
+                    "pixel10": {
+                        "label": "プラナ",
+                        "kind": "phone",
+                        "color": "#F2A7C3",
+                        "tailscale_ip": "127.0.0.1",
+                        "lan_ips": ["127.0.0.1"],
+                        "tx_token": "secret_tok_prana"
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let cfg = StageConfig {
+            host_name: Some("sarendia-orphanage".to_string()),
+            peers_file: Some(peers_path.to_string_lossy().into_owned()),
+            peers_port: Some(port),
+            ..StageConfig::default()
+        };
+
+        let mut app = KmsconStageApp::new_with_bgrt_pid(
+            "tty1",
+            cfg,
+            theme_dir,
+            power_dir,
+            tmp.path().join("none.pid"),
+            -1,
+            -1,
+            false,
+        );
+        let t_base = app.t0 + 1.0;
+        let _ = app.request_constellation_probe(t_base, 0.0);
+        server.join().unwrap();
+
+        // Wait briefly for worker mutex handoff
+        for _ in 0..40 {
+            app.poll_constellation(t_base + 0.5);
+            if app.companion_stars.iter().any(|s| s.online) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        assert_eq!(app.companion_stars.len(), 1);
+        assert!(app.companion_stars[0].online);
+        assert_eq!(app.companion_stars[0].battery_pct, Some(84));
+
+        // Render while whisper is active -> must contain companion label & battery
+        let rendered = String::from_utf8(app.render_frame(Some(t_base + 1.2))).unwrap();
+        assert!(rendered.contains("プラナ"));
+        assert!(rendered.contains("84%"));
+
+        // Tapping top-right status toggles whisper without opening soft keyboard
+        app.touch_kbd_open = false;
+        let submit = app.handle_event(&InputEvent::Pointer {
+            action: PointerAction::Press,
+            button: 0,
+            col: app.canvas.cols - 4,
+            row: 0,
+        });
+        assert!(!submit);
+        assert!(!app.touch_kbd_open);
     }
 }

@@ -73,12 +73,17 @@ let
     ];
 
   stageRuntimeConfig = pkgs.writeText "kmscon-stage-config.json" (
-    builtins.toJSON {
-      inherit (config.networking) hostName;
-      inherit (cfg) user vtCount oledBatteryBlack;
-      nushellPath = "${pkgs.nushell}/bin/nu";
-      sessions = cfg.guiSessions;
-    }
+    builtins.toJSON (
+      {
+        inherit (config.networking) hostName;
+        inherit (cfg) user vtCount oledBatteryBlack;
+        nushellPath = "${pkgs.nushell}/bin/nu";
+        sessions = cfg.guiSessions;
+      }
+      // lib.optionalAttrs (cfg.peersFile != null) {
+        inherit (cfg) peersFile;
+      }
+    )
   );
 
   stageExe = getExe cfg.stagePackage;
@@ -272,6 +277,12 @@ in
       type = types.separatedString " ";
       default = "";
       description = "Additional flags appended to kmscon before `--`.";
+    };
+
+    peersFile = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      description = "Optional path to a multi-node continuity `peers.json` for sky companion stars.";
     };
 
     quietBoot = mkOption {
