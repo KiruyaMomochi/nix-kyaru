@@ -34,9 +34,13 @@
   ];
 
   # Plain systemd-boot for now; switch to lanzaboote once Secure Boot is set up.
+  # timeout = 0 keeps the firmware BGRT untouched until early KMS (hold Space for boot menu).
   boot.loader.systemd-boot.enable = true;
+  boot.loader.timeout = 0;
   boot.loader.efi.canTouchEfiVariables = true;
   boot.kernelPackages = pkgs.linuxPackages_latest;
+  boot.initrd.kernelModules = [ "amdgpu" ];
+  boot.kernelParams = [ "amdgpu.seamless=1" ];
 
   services.fwupd.enable = true;
   hardware.graphics.enable = true;
