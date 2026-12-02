@@ -12,7 +12,9 @@ use crate::greetd::{
     SessionKind, SessionTarget,
 };
 use crate::pam::run_pam_shell_session;
-use crate::sdbus::{BootStateSnapshot, SystemdBootObserver};
+use crate::sdbus::{
+    trigger_login1_power_action, BootStateSnapshot, PowerAction, SystemdBootObserver,
+};
 use libc::{c_int, c_ulong, c_ushort, c_void};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -398,6 +400,7 @@ pub enum KeyKind {
     Escape,
     Left,
     Right,
+    F12,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -530,6 +533,12 @@ pub fn parse_ansi_input(buf: &str) -> (Vec<InputEvent>, String) {
                         if j >= bytes.len() {
                             return (events, rem.to_string());
                         }
+                        if bytes[j] == b'~' {
+                            let param = &rem[2..j];
+                            if param == "24" || param.starts_with("24;") {
+                                events.push(InputEvent::Key(KeyKind::F12));
+                            }
+                        }
                         i += j + 1;
                         continue;
                     }
@@ -588,6 +597,7 @@ pub enum StageMode {
     Login,
     Locked,
     DesktopHandoff,
+    PoweringDown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -670,6 +680,11 @@ pub struct KmsconStageApp {
 
     pub canvas: CellCanvas,
     vt_pill_hitboxes: Vec<(usize, usize, usize)>,
+    hostname_hitbox: Option<(usize, usize)>,
+    power_item_hitboxes: Vec<(PowerAction, usize, usize)>,
+    pub power_menu_open: bool,
+    pub power_menu_idx: usize,
+    pub last_power_action: Option<PowerAction>,
     target_hitbox: Option<(usize, usize, usize)>,
     user_hitbox: Option<(usize, usize, usize)>,
     pw_hitbox: Option<(usize, usize, usize)>,
@@ -879,6 +894,11 @@ impl KmsconStageApp {
             bgrt_held_at_start: bgrt_held,
             canvas: CellCanvas::new(cols, rows, init_bg),
             vt_pill_hitboxes: Vec::new(),
+            hostname_hitbox: None,
+            power_item_hitboxes: Vec::new(),
+            power_menu_open: false,
+            power_menu_idx: 0,
+            last_power_action: None,
             target_hitbox: None,
             user_hitbox: None,
             pw_hitbox: None,
@@ -892,7 +912,9 @@ impl KmsconStageApp {
 
     #[inline]
     pub fn is_vt_locked(&self) -> bool {
-        self.mode == StageMode::Locked || !self.password.is_empty()
+        self.mode == StageMode::Locked
+            || self.mode == StageMode::PoweringDown
+            || !self.password.is_empty()
     }
 
     fn eval_bg_glow(&self, now: f64) -> f64 {
@@ -945,12 +967,32 @@ impl KmsconStageApp {
     pub fn set_lock_mode(&mut self, locked: bool) {
         if locked {
             self.mode = StageMode::Locked;
+            self.power_menu_open = false;
             self.password.clear();
             self.touch_kbd_open = false;
             self.pending_osc.push_str("\x1b]777;kbd=off\x07");
         } else if self.mode == StageMode::Locked {
             self.mode = StageMode::Login;
             self.password.clear();
+        }
+    }
+
+    pub fn execute_power_action(&mut self, action: PowerAction) {
+        self.power_menu_open = false;
+        self.last_power_action = Some(action);
+        match action {
+            PowerAction::Sleep => {
+                self.set_lock_mode(true);
+            }
+            PowerAction::Reboot | PowerAction::PowerOff => {
+                self.mode = StageMode::PoweringDown;
+                self.password.clear();
+                self.touch_kbd_open = false;
+                self.pending_osc.push_str("\x1b]777;kbd=off\x07");
+            }
+        }
+        if self.enable_dbus {
+            let _ = trigger_login1_power_action(action);
         }
     }
 
@@ -1069,7 +1111,7 @@ impl KmsconStageApp {
     }
 
     pub fn pick_pose_and_offset(&self, now: f64) -> (&'static str, isize, bool) {
-        if self.mode == StageMode::Locked {
+        if self.mode == StageMode::Locked || self.mode == StageMode::PoweringDown {
             return ("closed", 0, false);
         }
         if self.mode == StageMode::DesktopHandoff {
@@ -1246,14 +1288,40 @@ impl KmsconStageApp {
             self.draw_boot_river(&room, rel_t, river_fade as f32);
         }
 
-        let login_row = (self.canvas.rows.saturating_sub(3)).min(16.max(2 + self.pose_rows - 2));
-        self.draw_login_prompt(&room, now, 3, login_row as isize);
+        if self.mode != StageMode::PoweringDown {
+            let login_row =
+                (self.canvas.rows.saturating_sub(3)).min(16.max(2 + self.pose_rows - 2));
+            self.draw_login_prompt(&room, now, 3, login_row as isize);
+        } else {
+            self.target_hitbox = None;
+            self.user_hitbox = None;
+            self.pw_hitbox = None;
+        }
 
         self.canvas.render_diff(chord, vt_locked, &prefix)
     }
 
+    pub fn render_shell_banner_frame(&mut self, now_opt: Option<f64>) -> Vec<u8> {
+        let now = now_opt.unwrap_or_else(monotonic_sec);
+        self.power_menu_open = false;
+        self.refresh_power_mode(now, false);
+        let room = self.room_for_vt(self.vt_num);
+        let bg = self.current_bg(Some(now));
+        self.canvas.clear(bg);
+        let rel_t = (now - self.t0).max(0.0);
+
+        self.draw_top_bar(&room, bg, rel_t);
+        self.draw_sky_embers(&room, rel_t as f32, None);
+        self.draw_portrait(&room, "smile", 2, 2, rel_t as f32, None);
+
+        let chord = (room.c_left, room.c_mid, room.c_right);
+        let prefix = std::mem::take(&mut self.pending_osc);
+        self.canvas.render_diff(chord, false, &prefix)
+    }
+
     fn draw_top_bar(&mut self, room: &RoomPalette, bg: Rgb, rel_t: f64) {
         self.vt_pill_hitboxes.clear();
+        self.power_item_hitboxes.clear();
         let vt_locked = self.is_vt_locked();
         let inactive_vt_fg = if vt_locked {
             lerp_rgb(bg, room.dim_col, 0.22)
@@ -1281,13 +1349,49 @@ impl KmsconStageApp {
         }
 
         let cols = self.canvas.cols;
-        let host_w = self.hostname.chars().count();
+        let host_w = str_display_width(&self.hostname);
         let host_col = cols.saturating_sub(2 + host_w).max(24);
+        let host_fg = if self.power_menu_open {
+            lerp_rgb(room.dim_col, room.fg, 0.38)
+        } else {
+            room.dim_col
+        };
         self.canvas
-            .put_text(host_col as isize, 0, &self.hostname, room.dim_col, None, false);
+            .put_text(host_col as isize, 0, &self.hostname, host_fg, None, false);
+        self.hostname_hitbox = Some((
+            host_col.saturating_sub(1),
+            (host_col + host_w).min(cols.saturating_sub(1)),
+        ));
 
         let mut right_anchor = host_col;
         let min_left_bound = 2 + self.vt_count * 3;
+
+        if self.power_menu_open {
+            // Minimal inline power strip: `sleep  reboot  poweroff  <hostname>`
+            let gap = if host_col > min_left_bound + 26 { 2usize } else { 1usize };
+            let total_w: usize = PowerAction::ALL
+                .iter()
+                .map(|a| a.label().len() + gap)
+                .sum();
+            if right_anchor > min_left_bound + total_w {
+                let mut cur_c = right_anchor - total_w;
+                right_anchor = cur_c;
+                for (idx, &act) in PowerAction::ALL.iter().enumerate() {
+                    let lbl = act.label();
+                    let focused = idx == self.power_menu_idx;
+                    let fg = if focused {
+                        self.theme.accent
+                    } else {
+                        room.dim_col
+                    };
+                    self.canvas
+                        .put_text(cur_c as isize, 0, lbl, fg, None, focused);
+                    let end_c = cur_c + lbl.len().saturating_sub(1);
+                    self.power_item_hitboxes.push((act, cur_c, end_c));
+                    cur_c += lbl.len() + gap;
+                }
+            }
+        }
 
         let show_timer = !self.boot_finished || (rel_t - self.boot_finish_elapsed < 4.0);
         if show_timer {
@@ -2024,7 +2128,7 @@ impl KmsconStageApp {
     }
 
     pub fn handle_event(&mut self, ev: &InputEvent) -> bool {
-        if self.mode == StageMode::DesktopHandoff {
+        if self.mode == StageMode::DesktopHandoff || self.mode == StageMode::PoweringDown {
             return false;
         }
 
@@ -2037,6 +2141,40 @@ impl KmsconStageApp {
             InputEvent::Key(k) => {
                 if self.touch_kbd_open {
                     self.touch_kbd_open = false;
+                }
+                if *k == KeyKind::F12 {
+                    if self.mode == StageMode::Locked {
+                        self.mode = StageMode::Login;
+                    }
+                    self.power_menu_open = !self.power_menu_open;
+                    if self.power_menu_open {
+                        self.power_menu_idx = 0;
+                    }
+                    return false;
+                }
+                if self.power_menu_open {
+                    match k {
+                        KeyKind::Escape => {
+                            self.power_menu_open = false;
+                        }
+                        KeyKind::Left => {
+                            let n = PowerAction::ALL.len();
+                            self.power_menu_idx = (self.power_menu_idx + n - 1) % n;
+                        }
+                        KeyKind::Right | KeyKind::Tab => {
+                            let n = PowerAction::ALL.len();
+                            self.power_menu_idx = (self.power_menu_idx + 1) % n;
+                        }
+                        KeyKind::Enter => {
+                            let act = PowerAction::ALL
+                                [self.power_menu_idx.min(PowerAction::ALL.len() - 1)];
+                            self.execute_power_action(act);
+                        }
+                        _ => {
+                            self.power_menu_open = false;
+                        }
+                    }
+                    return false;
                 }
                 if self.mode == StageMode::Locked {
                     self.mode = StageMode::Login;
@@ -2053,6 +2191,43 @@ impl KmsconStageApp {
                 let col = *col;
                 let row = *row;
 
+                // While inline power menu is open:
+                // - Tapping an action executes it immediately
+                // - Tapping hostname or anywhere outside dismisses the strip cleanly
+                if self.power_menu_open {
+                    if row == 0 {
+                        for &(act, c0, c1) in &self.power_item_hitboxes {
+                            if col >= c0.saturating_sub(1) && col <= c1 + 1 {
+                                self.execute_power_action(act);
+                                return false;
+                            }
+                        }
+                    }
+                    self.power_menu_open = false;
+                    return false;
+                }
+
+                // Tapping hostname in top-right corner toggles inline power strip without opening soft keyboard
+                let host_c0 = self
+                    .hostname_hitbox
+                    .map(|(c0, _)| c0)
+                    .unwrap_or_else(|| {
+                        let hw = str_display_width(&self.hostname);
+                        self.canvas.cols.saturating_sub(2 + hw).max(24).saturating_sub(1)
+                    });
+                let host_c1 = self
+                    .hostname_hitbox
+                    .map(|(_, c1)| c1)
+                    .unwrap_or_else(|| self.canvas.cols.saturating_sub(1));
+                if row == 0 && (host_c0..=host_c1).contains(&col) {
+                    if self.mode == StageMode::Locked {
+                        self.mode = StageMode::Login;
+                    }
+                    self.power_menu_open = true;
+                    self.power_menu_idx = 0;
+                    return false;
+                }
+
                 // Row 0 VT numbers: switch VT only when unlocked, never open touch keyboard
                 for &(vt_i, c0, c1) in &self.vt_pill_hitboxes {
                     if row == 0 && (c0..=c1).contains(&col) {
@@ -2063,11 +2238,13 @@ impl KmsconStageApp {
                     }
                 }
 
-                // Tapping top-right status or companion stars reveals/toggles constellation whisper
+                // Tapping top-right battery/timer status or companion stars reveals/toggles constellation whisper
                 if self.mode != StageMode::Locked {
                     if let Some((r0, r1, c0, c1)) = self.constellation_hitbox {
                         let on_stars = (r0..=r1).contains(&row) && (c0..=c1).contains(&col);
-                        let on_top_right = row == 0 && col >= self.canvas.cols.saturating_sub(28);
+                        let on_top_right = row == 0
+                            && col >= self.canvas.cols.saturating_sub(28)
+                            && col < host_c0;
                         if on_stars || on_top_right {
                             self.toggle_star_whisper(now);
                             return false;
@@ -2174,7 +2351,7 @@ impl KmsconStageApp {
                 }
                 false
             }
-            KeyKind::Escape | KeyKind::Left | KeyKind::Right => false,
+            KeyKind::Escape | KeyKind::Left | KeyKind::Right | KeyKind::F12 => false,
         }
     }
 
@@ -2202,7 +2379,7 @@ impl KmsconStageApp {
         }
         write_all_fd(
             self.out_fd,
-            b"\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[2J\x1b[H",
+            b"\x1b[?25l\x1b[0 q\x1b[r\x1b[?7l\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[2J\x1b[H",
         );
         self.canvas.invalidate();
         self.canvas.last_osc_vtlock = None;
@@ -2216,10 +2393,10 @@ impl KmsconStageApp {
     ) {
         let seq = if let Some(row) = clear_lower_from_row {
             format!(
-                "\x1b]777;vtlock=0\x07\x1b]777;kbd=off\x07\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?7h\x1b[?25h\x1b[0m\x1b[{row};1H\x1b[J"
+                "\x1b]777;vtlock=0\x07\x1b]777;kbd=off\x07\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[r\x1b[?7h\x1b[0m\x1b[{row};1H\x1b[J\x1b[0 q\x1b[?25h"
             )
         } else {
-            "\x1b]777;vtlock=0\x07\x1b]777;kbd=off\x07\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?7h\x1b[?25h\x1b[0m\x1b[2J\x1b[H"
+            "\x1b]777;vtlock=0\x07\x1b]777;kbd=off\x07\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[r\x1b[?7h\x1b[0m\x1b[2J\x1b[H\x1b[0 q\x1b[?25h"
                 .to_string()
         };
         write_all_fd(self.out_fd, seq.as_bytes());
@@ -2312,12 +2489,15 @@ impl KmsconStageApp {
             handoff_exit_outer_kmscon(false);
         }
 
-        let shell_row = (self.canvas.rows.saturating_sub(2)).min(16.max(2 + self.pose_rows - 1));
+        // Portrait occupies 1-based rows 3..=(2 + pose_rows); place shell prompt cleanly below it
+        let shell_row = (4 + self.pose_rows)
+            .min(self.canvas.rows.saturating_sub(2))
+            .max(2);
         let nushell = self.nushell_path.clone();
         let in_fd = self.in_fd;
         let vt_num = self.vt_num;
 
-        // Pre-prepare clean top portrait only once PAM authentication succeeds
+        // Pre-prepare clean top portrait banner (without login prompt cursor block) once PAM auth succeeds
         let pam_res = run_pam_shell_session(
             "login",
             &user,
@@ -2327,7 +2507,7 @@ impl KmsconStageApp {
             Some(nushell.as_str()),
             || {
                 self.password.clear();
-                let top_frame = self.render_frame(None);
+                let top_frame = self.render_shell_banner_frame(None);
                 if !top_frame.is_empty() {
                     write_all_fd(self.out_fd, &top_frame);
                 }

@@ -1,9 +1,11 @@
 use crate::common::{
     build_sky_embers, chord_color, clampf, compute_kmscon_geom, ease_out_cubic, hash_unit,
     is_on_battery_power, lerp_rgb, lerpf, load_poses, load_theme, monotonic_usec, parse_kmscon_conf,
-    parse_rgb, smoothstepf, KmsconCellGeom, PoseSet, Rgb, RoomPalette, DOT_POS,
+    parse_rgb, smoothstepf, KmsconCellGeom, PoseSet, Rgb, RoomPalette, ThemeData, DOT_POS,
 };
-use libc::{c_int, c_uint, c_void};
+use crate::sdbus::{ShutdownJobWatcher, StoppingUnitInfo};
+use libc::{c_int, c_uint, c_ulong, c_void};
+use std::collections::HashSet;
 use std::ffi::CStr;
 use std::fs::{self, File};
 use std::io::Write;
@@ -234,88 +236,118 @@ pub fn load_bmp_file(path: &Path) -> Option<BmpImage> {
     load_bmp_from_bytes(&data)
 }
 
-/// Transform a physical GOP BGRT image + `(phys_xoff, phys_yoff)` on `(pw, ph)` into logical
-/// upright coordinates `(lw, lh)` so `blit_to_drm_fb` reproduces the exact firmware framebuffer
-/// at `p = 0.0` with 0-pixel jump even on rotated portrait panels (e.g. GPD Pocket 4 `Right`).
-pub fn unrotate_physical_bgrt_to_logical(
-    bmp: &BmpImage,
-    phys_xoff: i32,
-    phys_yoff: i32,
+/// Resolve logical `(lx, ly)` placement on the upright `(lw, lh)` canvas for an ACPI BGRT image.
+///
+/// Per ACPI 6.5 §5.2.22, `/sys/firmware/acpi/bgrt/image` is *always* stored in its upright
+/// human-readable orientation (never 90°-rotated in memory; `status` bits `[2:1]` only record
+/// the rotation applied by firmware when blitting to the physical panel).
+///
+/// Firmware implementations on portrait-panel devices differ in what they write to
+/// `xoffset`/`yoffset`:
+/// - Logical upright coordinates `(lx, ly)` (e.g. GPD Pocket 4 `saren`: `pw=1600, ph=2560,
+///   orient=Right, status=7, bmp=452x191, xoffset=1054, yoffset=516` where `1054 + 452/2 = 1280 = lw/2`).
+/// - Physical framebuffer coordinates `(phys_x, phys_y)` of the rotated `(bh × bw)` rectangle on `(pw, ph)`.
+///
+/// We distinguish both cleanly by checking bounds and horizontal centering against `lw`, so
+/// `blit_to_drm_fb` reproduces the upright firmware logo at `p = 0.0` without double-rotation.
+pub fn resolve_bgrt_logical_offsets(
+    bmp_w: u32,
+    bmp_h: u32,
+    sys_xoff: Option<i32>,
+    sys_yoff: Option<i32>,
     pw: u32,
     ph: u32,
     orient: PanelOrient,
-) -> (BmpImage, i32, i32) {
-    let bw = bmp.width as usize;
-    let bh = bmp.height as usize;
+    bgrt_status: i32,
+) -> (i32, i32) {
+    let (lw, lh) = if orient.is_rotated_90() {
+        (ph, pw)
+    } else {
+        (pw, ph)
+    };
+    let bw = bmp_w as i32;
+    let bh = bmp_h as i32;
+    let lw_i = lw as i32;
+    let lh_i = lh as i32;
+    let pw_i = pw as i32;
+    let ph_i = ph as i32;
+
+    let def_lx = (lw_i - bw) / 2;
+    let def_ly = (lh_i * 382) / 1000 - bh / 2;
+
+    let (Some(sx), Some(sy)) = (sys_xoff, sys_yoff) else {
+        return (sys_xoff.unwrap_or(def_lx), sys_yoff.unwrap_or(def_ly));
+    };
+
     match orient {
-        PanelOrient::Normal | PanelOrient::Auto => (bmp.clone(), phys_xoff, phys_yoff),
+        PanelOrient::Normal | PanelOrient::Auto => (sx, sy),
+        PanelOrient::Right | PanelOrient::Left => {
+            let fits_logical = sx >= 0 && sy >= 0 && sx + bw <= lw_i && sy + bh <= lh_i;
+            let fits_phys = sx >= 0 && sy >= 0 && sx + bh <= pw_i && sy + bw <= ph_i;
+
+            // Inverse of `blit_to_drm_fb` for the rotated `(bh × bw)` bounding box on `(pw, ph)`:
+            // - Right (`px = pw - 1 - ly, py = lx`): `phys_x = pw - ly - bh, phys_y = lx`
+            // - Left  (`px = ly, py = ph - 1 - lx`): `phys_x = ly, phys_y = ph - lx - bw`
+            let (cand_lx, cand_ly) = if orient == PanelOrient::Right {
+                (sy, pw_i - sx - bh)
+            } else {
+                (ph_i - sy - bw, sx)
+            };
+
+            let err_logical = ((sx * 2 + bw) - lw_i).abs();
+            let err_phys = ((cand_lx * 2 + bw) - lw_i).abs();
+
+            if fits_logical && !fits_phys {
+                (sx, sy)
+            } else if fits_phys && !fits_logical {
+                (cand_lx, cand_ly)
+            } else if err_logical < err_phys {
+                (sx, sy)
+            } else if err_phys < err_logical {
+                (cand_lx, cand_ly)
+            } else if ((bgrt_status >> 1) & 3) != 0 {
+                (sx, sy)
+            } else {
+                (cand_lx, cand_ly)
+            }
+        }
         PanelOrient::UpsideDown => {
-            let mut out = vec![(0u8, 0u8, 0u8); bw * bh];
-            for ry in 0..bh {
-                for rx in 0..bw {
-                    out[ry * bw + rx] = bmp.pixels[(bh - 1 - ry) * bw + (bw - 1 - rx)];
-                }
+            let cand_lx = pw_i - sx - bw;
+            let cand_ly = ph_i - sy - bh;
+            let err_logical = ((sx * 2 + bw) - lw_i).abs();
+            let err_phys = ((cand_lx * 2 + bw) - lw_i).abs();
+            if err_logical < err_phys {
+                (sx, sy)
+            } else if err_phys < err_logical {
+                (cand_lx, cand_ly)
+            } else if sy * 2 + bh <= lh_i + 4 {
+                // Standard UEFI BGRT logos sit in the upper half (~38.2%) or dead center in upright coords
+                (sx, sy)
+            } else {
+                (cand_lx, cand_ly)
             }
-            let lx = pw as i32 - phys_xoff - bmp.width as i32;
-            let ly = ph as i32 - phys_yoff - bmp.height as i32;
-            (
-                BmpImage {
-                    width: bmp.width,
-                    height: bmp.height,
-                    pixels: out,
-                },
-                lx,
-                ly,
-            )
         }
-        PanelOrient::Right => {
-            // blit_to_drm_fb maps logical (lx, ly) -> physical px = (pw - 1) - ly, py = lx
-            let rw = bh;
-            let rh = bw;
-            let mut out = vec![(0u8, 0u8, 0u8); rw * rh];
-            for ry in 0..rh {
-                let bx = bw - 1 - ry;
-                for rx in 0..rw {
-                    let by = rx;
-                    out[ry * rw + rx] = bmp.pixels[by * bw + bx];
-                }
-            }
-            let lx = phys_yoff;
-            let ly = pw as i32 - phys_xoff - bmp.width as i32;
-            (
-                BmpImage {
-                    width: rw as u32,
-                    height: rh as u32,
-                    pixels: out,
-                },
-                lx,
-                ly,
-            )
-        }
-        PanelOrient::Left => {
-            // blit_to_drm_fb maps logical (lx, ly) -> physical px = ly, py = (ph - 1) - lx
-            let rw = bh;
-            let rh = bw;
-            let mut out = vec![(0u8, 0u8, 0u8); rw * rh];
-            for ry in 0..rh {
-                let bx = ry;
-                for rx in 0..rw {
-                    let by = bh - 1 - rx;
-                    out[ry * rw + rx] = bmp.pixels[by * bw + bx];
-                }
-            }
-            let lx = ph as i32 - phys_yoff - bmp.height as i32;
-            let ly = phys_xoff;
-            (
-                BmpImage {
-                    width: rw as u32,
-                    height: rh as u32,
-                    pixels: out,
-                },
-                lx,
-                ly,
-            )
-        }
+    }
+}
+
+/// Map normalized `[0.0, 1.0]` touchscreen hardware coordinates `(norm_x, norm_y)` on the physical
+/// panel to upright logical `(lx, ly)` canvas coordinates matching `blit_to_drm_fb`.
+pub fn map_touch_to_logical(
+    norm_x: f32,
+    norm_y: f32,
+    lw: u32,
+    lh: u32,
+    orient: PanelOrient,
+) -> (f32, f32) {
+    let u = clampf(norm_x, 0.0, 1.0);
+    let v = clampf(norm_y, 0.0, 1.0);
+    let max_lx = lw.saturating_sub(1) as f32;
+    let max_ly = lh.saturating_sub(1) as f32;
+    match orient {
+        PanelOrient::Normal | PanelOrient::Auto => (u * max_lx, v * max_ly),
+        PanelOrient::UpsideDown => ((1.0 - u) * max_lx, (1.0 - v) * max_ly),
+        PanelOrient::Right => (v * max_lx, (1.0 - u) * max_ly),
+        PanelOrient::Left => ((1.0 - v) * max_lx, u * max_ly),
     }
 }
 
@@ -327,22 +359,50 @@ pub struct DestDot {
     pub final_alpha: f32,
 }
 
-pub fn build_dest_dots(
-    lw: u32,
-    lh: u32,
+fn select_pose_grid<'a>(poses: &'a PoseSet, pose_name: &str) -> Option<&'a Vec<Vec<(u8, u8)>>> {
+    let g = &poses.grids;
+    match pose_name {
+        "jito" => g
+            .get("jito")
+            .or_else(|| g.get("half"))
+            .or_else(|| g.get("closed"))
+            .or_else(|| poses.get("open")),
+        "angry" => g
+            .get("angry")
+            .or_else(|| g.get("flinch"))
+            .or_else(|| g.get("jito"))
+            .or_else(|| g.get("closed"))
+            .or_else(|| poses.get("open")),
+        "exhale_close" => g
+            .get("exhale_close")
+            .or_else(|| g.get("closed"))
+            .or_else(|| poses.get("open")),
+        other => g
+            .get(other)
+            .or_else(|| g.get("closed"))
+            .or_else(|| poses.get("open")),
+    }
+}
+
+pub fn build_portrait_pose_dots(
     geom: &KmsconCellGeom,
     poses: Option<&PoseSet>,
+    pose_name: &str,
+    row_dip: i32,
 ) -> Vec<DestDot> {
-    let _ = (lw, lh);
-    let mut dots = Vec::with_capacity(2560);
+    let mut dots = Vec::with_capacity(2300);
 
     if let Some(pset) = poses {
-        if let Some(closed) = pset.grids.get("closed").or_else(|| pset.get("open")) {
+        if let Some(grid) = select_pose_grid(pset, pose_name) {
             let max_r = pset.rows.min(geom.rows.saturating_sub(3) as usize);
             let max_c = pset.cols.min(geom.cols.saturating_sub(3) as usize);
             let denom = pset.cols.saturating_sub(1).max(1) as f32;
 
-            for (r, row_cells) in closed.iter().enumerate().take(max_r) {
+            for (r, row_cells) in grid.iter().enumerate().take(max_r) {
+                let eff_r = (2 + r as i32 + row_dip).max(0) as u32;
+                if eff_r >= geom.rows {
+                    continue;
+                }
                 for (c, &(bits, br)) in row_cells.iter().enumerate().take(max_c) {
                     if r >= 18 && c < 46 {
                         continue;
@@ -354,7 +414,7 @@ pub fn build_dest_dots(
                     let breath = 1.0 + 0.09 * (-t_frac * 2.2_f32).sin();
                     let bright = ((br as f32 / 255.0) * breath).clamp(0.02, 1.0);
                     let cell_x0 = geom.pad_x as f32 + (2 + c as u32) as f32 * geom.fw as f32;
-                    let cell_y0 = geom.pad_y as f32 + (2 + r as u32) as f32 * geom.fh as f32;
+                    let cell_y0 = geom.pad_y as f32 + eff_r as f32 * geom.fh as f32;
 
                     for (bit_idx, &(dx, dy)) in DOT_POS.iter().enumerate() {
                         if (bits & (1u8 << bit_idx)) != 0 {
@@ -373,12 +433,13 @@ pub fn build_dest_dots(
         }
     }
 
-    // Fallback procedural sleeping portrait arcs if stage-poses.json wasn't generated yet
+    // Fallback procedural portrait arcs if stage-poses.json wasn't generated yet
     if dots.is_empty() {
         let p_cols = 96u32.min(geom.cols.saturating_sub(4));
         let p_rows = 21u32.min(geom.rows.saturating_sub(4));
         let denom = p_cols.saturating_sub(1).max(1) as f32;
         for r in 1..p_rows {
+            let eff_r = (2 + r as i32 + row_dip).max(0) as u32;
             for c in 8..p_cols {
                 if r >= 18 && c < 46 {
                     continue;
@@ -388,14 +449,21 @@ pub fn build_dest_dots(
                 let ring = (nx * nx + ny * ny).sqrt();
                 let left_lash = (r == 10 || r == 11) && (26..=38).contains(&c);
                 let right_lash = (r == 10 || r == 11) && (52..=64).contains(&c);
+                let jito_pupil = pose_name == "jito" && r == 11 && (c == 34 || c == 60);
                 let hair_arc = (0.72..=1.08).contains(&ring) && ny < 0.78;
-                if !(left_lash || right_lash || hair_arc) {
+                if !(left_lash || right_lash || hair_arc || jito_pupil) {
                     continue;
                 }
-                let bits: u8 = if left_lash || right_lash { 0x36 } else { 0x55 };
+                let bits: u8 = if jito_pupil {
+                    0xff
+                } else if left_lash || right_lash {
+                    0x36
+                } else {
+                    0x55
+                };
                 let t_frac = c as f32 / denom;
                 let cell_x0 = geom.pad_x as f32 + (2 + c) as f32 * geom.fw as f32;
-                let cell_y0 = geom.pad_y as f32 + (2 + r) as f32 * geom.fh as f32;
+                let cell_y0 = geom.pad_y as f32 + eff_r as f32 * geom.fh as f32;
                 for (bit_idx, &(dx, dy)) in DOT_POS.iter().enumerate() {
                     if (bits & (1u8 << bit_idx)) != 0 {
                         dots.push(DestDot {
@@ -410,7 +478,11 @@ pub fn build_dest_dots(
         }
     }
 
-    // Add the 68 lingering right-sky embers matching kmscon-stage!
+    dots
+}
+
+pub fn build_sky_ember_dots(geom: &KmsconCellGeom, phase_shift: f32) -> Vec<DestDot> {
+    let mut dots = Vec::with_capacity(160);
     let cols_i = geom.cols as i32;
     let rows_i = geom.rows as i32;
     let sky_c0 = (cols_i - 6).min(48.max((cols_i as f32 * 0.60) as i32));
@@ -423,7 +495,7 @@ pub fn build_dest_dots(
         if col < 0 || col >= cols_i {
             continue;
         }
-        let twinkle = 0.45 + 0.55 * e.phase.sin();
+        let twinkle = 0.45 + 0.55 * (e.phase + phase_shift).sin();
         let alpha = (twinkle * 0.58).clamp(0.03, 1.0);
         let cell_x0 = geom.pad_x as f32 + col as f32 * geom.fw as f32;
         let cell_y0 = geom.pad_y as f32 + e.row as f32 * geom.fh as f32;
@@ -438,7 +510,18 @@ pub fn build_dest_dots(
             }
         }
     }
+    dots
+}
 
+pub fn build_dest_dots(
+    lw: u32,
+    lh: u32,
+    geom: &KmsconCellGeom,
+    poses: Option<&PoseSet>,
+) -> Vec<DestDot> {
+    let _ = (lw, lh);
+    let mut dots = build_portrait_pose_dots(geom, poses, "closed", 0);
+    dots.extend(build_sky_ember_dots(geom, 0.0));
     dots
 }
 
@@ -902,6 +985,296 @@ pub fn render_shutdown_frame(
         let pin_r = lerpf(dot_radius * 1.15, 0.75, shrink);
         draw_star_disc(canvas, lw, lh, cx, cy, halo_r, room.c_mid, core_a * 0.38);
         draw_star_disc(canvas, lw, lh, cx, cy, pin_r, warm_core, core_a * 0.98);
+    }
+}
+
+// ============================================================================
+// Interactive Shutdown Wait Stage (5x7 Dot-Matrix Glyphs, Anger Mark & Poses)
+// ============================================================================
+
+fn glyph_5x7(ch: char) -> [u8; 7] {
+    match ch.to_ascii_uppercase() {
+        'A' => [0x0e, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11],
+        'B' => [0x1e, 0x11, 0x11, 0x1e, 0x11, 0x11, 0x1e],
+        'C' => [0x0e, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0e],
+        'D' => [0x1e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1e],
+        'E' => [0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x1f],
+        'F' => [0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x10],
+        'G' => [0x0e, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0f],
+        'H' => [0x11, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11],
+        'I' => [0x0e, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e],
+        'J' => [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0c],
+        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1f],
+        'M' => [0x11, 0x1b, 0x15, 0x15, 0x11, 0x11, 0x11],
+        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+        'O' => [0x0e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e],
+        'P' => [0x1e, 0x11, 0x11, 0x1e, 0x10, 0x10, 0x10],
+        'Q' => [0x0e, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0d],
+        'R' => [0x1e, 0x11, 0x11, 0x1e, 0x14, 0x12, 0x11],
+        'S' => [0x0f, 0x10, 0x10, 0x0e, 0x01, 0x01, 0x1e],
+        'T' => [0x1f, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e],
+        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0a, 0x04],
+        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1b, 0x11],
+        'X' => [0x11, 0x11, 0x0a, 0x04, 0x0a, 0x11, 0x11],
+        'Y' => [0x11, 0x11, 0x0a, 0x04, 0x04, 0x04, 0x04],
+        'Z' => [0x1f, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1f],
+        '0' => [0x0e, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0e],
+        '1' => [0x04, 0x0c, 0x04, 0x04, 0x04, 0x04, 0x0e],
+        '2' => [0x0e, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1f],
+        '3' => [0x1e, 0x01, 0x01, 0x0e, 0x01, 0x01, 0x1e],
+        '4' => [0x02, 0x06, 0x0a, 0x12, 0x1f, 0x02, 0x02],
+        '5' => [0x1f, 0x10, 0x1e, 0x01, 0x01, 0x11, 0x0e],
+        '6' => [0x06, 0x08, 0x10, 0x1e, 0x11, 0x11, 0x0e],
+        '7' => [0x1f, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        '8' => [0x0e, 0x11, 0x11, 0x0e, 0x11, 0x11, 0x0e],
+        '9' => [0x0e, 0x11, 0x11, 0x0f, 0x01, 0x02, 0x0c],
+        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x0c],
+        ':' => [0x00, 0x0c, 0x0c, 0x00, 0x0c, 0x0c, 0x00],
+        '-' => [0x00, 0x00, 0x00, 0x1f, 0x00, 0x00, 0x00],
+        '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1f],
+        '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
+        '\\' => [0x10, 0x08, 0x08, 0x04, 0x02, 0x02, 0x01],
+        '@' => [0x0e, 0x11, 0x17, 0x15, 0x17, 0x10, 0x0e],
+        '[' | '(' => [0x0e, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0e],
+        ']' | ')' => [0x0e, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0e],
+        '+' => [0x00, 0x04, 0x04, 0x1f, 0x04, 0x04, 0x00],
+        '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
+        ' ' => [0; 7],
+        _ => [0x00, 0x0e, 0x0a, 0x0e, 0x00, 0x00, 0x00],
+    }
+}
+
+pub fn draw_dot_text(
+    canvas: &mut [u32],
+    lw: u32,
+    lh: u32,
+    x0: f32,
+    y0: f32,
+    step: f32,
+    dot_r: f32,
+    text: &str,
+    col: Rgb,
+    opacity: f32,
+) -> f32 {
+    let mut cur_x = x0;
+    let adv = step * 6.2;
+    for ch in text.chars() {
+        if cur_x + step * 5.0 >= lw as f32 {
+            break;
+        }
+        let rows = glyph_5x7(ch);
+        for (ry, &bits) in rows.iter().enumerate() {
+            if bits == 0 {
+                continue;
+            }
+            let py = y0 + ry as f32 * step;
+            for rx in 0..5 {
+                if (bits & (1u8 << (4 - rx))) != 0 {
+                    let px = cur_x + rx as f32 * step;
+                    draw_star_disc(canvas, lw, lh, px, py, dot_r, col, opacity);
+                }
+            }
+        }
+        cur_x += adv;
+    }
+    cur_x - x0
+}
+
+/// Draw a tiny coral Braille/dot-matrix anger vein mark (`💢`) near the portrait's right temple.
+pub fn draw_coral_anger_mark(
+    canvas: &mut [u32],
+    lw: u32,
+    lh: u32,
+    cx: f32,
+    cy: f32,
+    scale: f32,
+    col: Rgb,
+    opacity: f32,
+) {
+    // Four curved right-angle vein ticks arranged symmetrically around `(cx, cy)`
+    const QUAD_PTS: [(f32, f32); 5] = [
+        (0.32, 0.95),
+        (0.34, 0.56),
+        (0.42, 0.42),
+        (0.56, 0.34),
+        (0.95, 0.32),
+    ];
+    let rad = (scale * 0.16).max(1.1);
+    for &(sx, sy) in &[(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+        for &(ox, oy) in &QUAD_PTS {
+            let px = cx + sx * ox * scale;
+            let py = cy + sy * oy * scale;
+            draw_star_disc(canvas, lw, lh, px, py, rad, col, opacity);
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ShutdownWaitVisual<'a> {
+    CalmSleep,
+    JitoStuck {
+        unit_name: &'a str,
+        elapsed_sec: f64,
+    },
+    AngryKill {
+        unit_name: &'a str,
+    },
+    ExhaleRelief,
+}
+
+/// Render an interactive shutdown waiting frame (portrait pose + twinkling sky + optional stuck
+/// unit amber status line / coral `💢` mark). Returns the logical `(x0, y0, x1, y1)` hit-box for
+/// touch-to-kill when `JitoStuck` is displayed.
+#[allow(clippy::too_many_arguments)]
+pub fn render_shutdown_wait_frame(
+    canvas: &mut [u32],
+    lw: u32,
+    lh: u32,
+    geom: &KmsconCellGeom,
+    room: &RoomPalette,
+    warn_amber: Rgb,
+    err_coral: Rgb,
+    dot_radius: f32,
+    poses: Option<&PoseSet>,
+    visual: &ShutdownWaitVisual<'_>,
+    anim_sec: f32,
+) -> Option<(i32, i32, i32, i32)> {
+    canvas.fill(pack_xrgb(room.bg.0, room.bg.1, room.bg.2));
+
+    let (pose_name, row_dip, rim_tint): (&str, i32, Option<(Rgb, f32)>) = match visual {
+        ShutdownWaitVisual::CalmSleep => ("closed", 0, None),
+        ShutdownWaitVisual::JitoStuck { .. } => ("jito", 0, Some((warn_amber, 0.18))),
+        ShutdownWaitVisual::AngryKill { .. } => ("angry", 0, Some((err_coral, 0.28))),
+        ShutdownWaitVisual::ExhaleRelief => ("exhale_close", 1, None),
+    };
+
+    let portrait_dots = build_portrait_pose_dots(geom, poses, pose_name, row_dip);
+    let breath_shift = 0.04 * (anim_sec * 1.35).sin();
+    for d in &portrait_dots {
+        let mut col = chord_color(room, d.col_frac, breath_shift);
+        if let Some((rim_c, strength)) = rim_tint {
+            if d.col_frac > 0.72 {
+                let k = smoothstepf(0.72, 1.0, d.col_frac) * strength;
+                col = lerp_rgb(col, rim_c, k);
+            }
+        }
+        let pulse = 0.94 + 0.06 * (anim_sec * 1.6 - d.col_frac * 2.2).sin();
+        draw_star_disc(
+            canvas,
+            lw,
+            lh,
+            d.x,
+            d.y,
+            dot_radius,
+            col,
+            (d.final_alpha * pulse).clamp(0.02, 1.0),
+        );
+    }
+
+    for e in build_sky_ember_dots(geom, anim_sec * 2.1) {
+        let mut col = chord_color(room, e.col_frac, 0.0);
+        if let Some((rim_c, strength)) = rim_tint {
+            col = lerp_rgb(col, rim_c, strength * 0.7);
+        }
+        draw_star_disc(canvas, lw, lh, e.x, e.y, dot_radius, col, e.final_alpha);
+    }
+
+    let step = (geom.fh as f32 / 9.2).clamp(2.0, 5.2);
+    let txt_r = (dot_radius * 0.78).max(step * 0.34).max(0.85);
+    let status_x = (geom.pad_x + 3 * geom.fw) as f32;
+    let status_y = ((geom.pad_y + (2 + 21 + 2) * geom.fh) as f32)
+        .min((lh as f32 - step * 11.0).max(step * 4.0));
+
+    match visual {
+        ShutdownWaitVisual::CalmSleep | ShutdownWaitVisual::ExhaleRelief => None,
+        ShutdownWaitVisual::JitoStuck {
+            unit_name,
+            elapsed_sec,
+        } => {
+            let max_chars = ((lw as f32 - status_x - step * 12.0) / (step * 6.2))
+                .floor()
+                .max(16.0) as usize;
+            let short_unit: String = unit_name
+                .chars()
+                .take(max_chars.saturating_sub(8).max(8))
+                .collect();
+            let main_txt = format!("{short_unit}  {elapsed_sec:.1}s");
+            let w_main = draw_dot_text(
+                canvas,
+                lw,
+                lh,
+                status_x,
+                status_y,
+                step,
+                txt_r,
+                &main_txt,
+                warn_amber,
+                0.95,
+            );
+
+            let pad_x = (geom.fw as i32 * 4).max(36);
+            let pad_y = (geom.fh as i32 * 2).max(36);
+            let hx0 = (status_x as i32 - pad_x).max(0);
+            let hy0 = (status_y as i32 - pad_y).max(0);
+            let hx1 = ((status_x + w_main) as i32 + pad_x).min(lw as i32 - 1);
+            let hy1 = ((status_y + step * 7.0) as i32 + pad_y).min(lh as i32 - 1);
+            Some((hx0, hy0, hx1, hy1))
+        }
+        ShutdownWaitVisual::AngryKill { unit_name } => {
+            // Right temple coordinates on the 96x21 portrait grid (`col ~ 66`, `row ~ 4`)
+            let has_dedicated_angry = poses
+                .map(|p| p.grids.contains_key("angry"))
+                .unwrap_or(false);
+            let temple_x = geom.pad_x as f32 + (2 + 66) as f32 * geom.fw as f32;
+            let temple_y = geom.pad_y as f32 + (2 + 4) as f32 * geom.fh as f32;
+            let mark_scale = (geom.fh as f32 * 0.72).max(11.0);
+            let pop = 0.92 + 0.12 * (anim_sec * 18.0).sin().abs();
+            let coral_vein: Rgb = (
+                err_coral.0.max(242),
+                err_coral.1.min(116),
+                err_coral.2.min(132),
+            );
+            if !has_dedicated_angry {
+                draw_coral_anger_mark(
+                    canvas,
+                    lw,
+                    lh,
+                    temple_x,
+                    temple_y,
+                    mark_scale * pop,
+                    coral_vein,
+                    0.98,
+                );
+            } else {
+                draw_coral_anger_mark(
+                    canvas,
+                    lw,
+                    lh,
+                    temple_x,
+                    temple_y,
+                    mark_scale * 0.85 * pop,
+                    coral_vein,
+                    0.90,
+                );
+            }
+
+            let kill_txt = format!("{unit_name}  [9]");
+            let _ = draw_dot_text(
+                canvas,
+                lw,
+                lh,
+                status_x,
+                status_y,
+                step,
+                txt_r,
+                &kill_txt,
+                err_coral,
+                0.96,
+            );
+            None
+        }
     }
 }
 
@@ -1734,7 +2107,7 @@ impl Default for DissolveConfig {
 }
 
 impl DissolveConfig {
-    pub fn resolve_room_and_poses(&self) -> (RoomPalette, Option<PoseSet>) {
+    pub fn resolve_theme_room_and_poses(&self) -> (ThemeData, RoomPalette, Option<PoseSet>) {
         let theme = load_theme(&self.theme_dir);
         let mut room = theme.room_for_vt(1);
         if self.oled_battery_black && is_on_battery_power(&self.sysfs_power) {
@@ -1758,7 +2131,245 @@ impl DissolveConfig {
             .clone()
             .unwrap_or_else(|| self.theme_dir.join("stage-poses.json"));
         let poses = load_poses(&pose_file);
+        (theme, room, poses)
+    }
+
+    pub fn resolve_room_and_poses(&self) -> (RoomPalette, Option<PoseSet>) {
+        let (_, room, poses) = self.resolve_theme_room_and_poses();
         (room, poses)
+    }
+}
+
+// ============================================================================
+// Non-blocking /dev/input/event* Reader (EVIOCGRAB=0, Keyboard + Rotated Touch)
+// ============================================================================
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct RawInputAbsInfo {
+    value: i32,
+    minimum: i32,
+    maximum: i32,
+    fuzz: i32,
+    flat: i32,
+    resolution: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RawInputEvent {
+    tv_sec: libc::c_long,
+    tv_usec: libc::c_long,
+    type_: u16,
+    code: u16,
+    value: i32,
+}
+
+const EV_SYN: u16 = 0x00;
+const EV_KEY: u16 = 0x01;
+const EV_ABS: u16 = 0x03;
+const SYN_REPORT: u16 = 0;
+
+const KEY_BACKSPACE: u16 = 14;
+const KEY_ENTER: u16 = 28;
+const KEY_LEFTCTRL: u16 = 29;
+const KEY_C: u16 = 46;
+const KEY_KPENTER: u16 = 96;
+const KEY_RIGHTCTRL: u16 = 97;
+const KEY_DELETE: u16 = 111;
+const BTN_TOUCH: u16 = 0x14a;
+
+const ABS_X: u16 = 0x00;
+const ABS_Y: u16 = 0x01;
+const ABS_MT_POSITION_X: u16 = 0x35;
+const ABS_MT_POSITION_Y: u16 = 0x36;
+const ABS_MT_TRACKING_ID: u16 = 0x39;
+
+#[inline]
+fn eviocgabs_req(abs_code: u16) -> c_ulong {
+    let dir_read = 2u64 << 30;
+    let sz = (std::mem::size_of::<RawInputAbsInfo>() as u64) << 16;
+    let ty = (b'E' as u64) << 8;
+    (dir_read | sz | ty | (0x40 + abs_code as u64)) as c_ulong
+}
+
+fn query_abs_range(fd: c_int, mt_code: u16, legacy_code: u16) -> Option<(i32, i32)> {
+    for code in [mt_code, legacy_code] {
+        let mut info = RawInputAbsInfo::default();
+        let rc = unsafe { libc::ioctl(fd, eviocgabs_req(code), &mut info) };
+        if rc >= 0 && info.maximum > info.minimum {
+            return Some((info.minimum, info.maximum));
+        }
+    }
+    None
+}
+
+struct EvdevNode {
+    fd: c_int,
+    x_range: Option<(i32, i32)>,
+    y_range: Option<(i32, i32)>,
+    cur_x: i32,
+    cur_y: i32,
+    saw_x: bool,
+    saw_y: bool,
+    touch_just_pressed: bool,
+    ctrl_down: bool,
+}
+
+struct EvdevKillListener {
+    nodes: Vec<EvdevNode>,
+}
+
+impl Drop for EvdevKillListener {
+    fn drop(&mut self) {
+        for n in self.nodes.drain(..) {
+            if n.fd >= 0 {
+                unsafe {
+                    libc::close(n.fd);
+                }
+            }
+        }
+    }
+}
+
+impl EvdevKillListener {
+    fn open_all() -> Self {
+        let mut nodes = Vec::new();
+        let Ok(entries) = fs::read_dir("/dev/input") else {
+            return Self { nodes };
+        };
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            let s = fname.to_string_lossy();
+            if !s.starts_with("event") {
+                continue;
+            }
+            let Ok(c_path) = std::ffi::CString::new(entry.path().to_string_lossy().as_bytes())
+            else {
+                continue;
+            };
+            // Non-blocking read-only open with EVIOCGRAB=0 (never grab devices!)
+            let fd = unsafe {
+                libc::open(
+                    c_path.as_ptr(),
+                    libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                continue;
+            }
+            let x_range = query_abs_range(fd, ABS_MT_POSITION_X, ABS_X);
+            let y_range = query_abs_range(fd, ABS_MT_POSITION_Y, ABS_Y);
+            nodes.push(EvdevNode {
+                fd,
+                x_range,
+                y_range,
+                cur_x: 0,
+                cur_y: 0,
+                saw_x: false,
+                saw_y: false,
+                touch_just_pressed: false,
+                ctrl_down: false,
+            });
+        }
+        Self { nodes }
+    }
+
+    fn poll_kill_trigger(
+        &mut self,
+        lw: u32,
+        lh: u32,
+        orient: PanelOrient,
+        hitbox: Option<(i32, i32, i32, i32)>,
+        allow_trigger: bool,
+    ) -> bool {
+        let ev_sz = std::mem::size_of::<RawInputEvent>();
+        let mut triggered = false;
+
+        for node in &mut self.nodes {
+            let mut buf = [RawInputEvent {
+                tv_sec: 0,
+                tv_usec: 0,
+                type_: 0,
+                code: 0,
+                value: 0,
+            }; 32];
+
+            loop {
+                let n = unsafe {
+                    libc::read(
+                        node.fd,
+                        buf.as_mut_ptr() as *mut c_void,
+                        buf.len() * ev_sz,
+                    )
+                };
+                if n < ev_sz as isize {
+                    break;
+                }
+                let count = (n as usize) / ev_sz;
+                for ev in &buf[..count] {
+                    match ev.type_ {
+                        EV_KEY => {
+                            if ev.code == KEY_LEFTCTRL || ev.code == KEY_RIGHTCTRL {
+                                node.ctrl_down = ev.value != 0;
+                            } else if ev.code == BTN_TOUCH {
+                                if ev.value == 1 {
+                                    node.touch_just_pressed = true;
+                                }
+                            } else if ev.value == 1 && allow_trigger {
+                                let is_kill_key = matches!(
+                                    ev.code,
+                                    KEY_ENTER | KEY_KPENTER | KEY_DELETE | KEY_BACKSPACE
+                                ) || (node.ctrl_down && ev.code == KEY_C);
+                                if is_kill_key {
+                                    triggered = true;
+                                }
+                            }
+                        }
+                        EV_ABS => match ev.code {
+                            ABS_X | ABS_MT_POSITION_X => {
+                                node.cur_x = ev.value;
+                                node.saw_x = true;
+                            }
+                            ABS_Y | ABS_MT_POSITION_Y => {
+                                node.cur_y = ev.value;
+                                node.saw_y = true;
+                            }
+                            ABS_MT_TRACKING_ID => {
+                                if ev.value >= 0 {
+                                    node.touch_just_pressed = true;
+                                }
+                            }
+                            _ => {}
+                        },
+                        EV_SYN if ev.code == SYN_REPORT => {
+                            if node.touch_just_pressed {
+                                node.touch_just_pressed = false;
+                                if allow_trigger && node.saw_x && node.saw_y {
+                                    if let (Some((xmin, xmax)), Some((ymin, ymax)), Some((hx0, hy0, hx1, hy1))) =
+                                        (node.x_range, node.y_range, hitbox)
+                                    {
+                                        let u = (node.cur_x - xmin) as f32
+                                            / (xmax - xmin).max(1) as f32;
+                                        let v = (node.cur_y - ymin) as f32
+                                            / (ymax - ymin).max(1) as f32;
+                                        let (lx, ly) = map_touch_to_logical(u, v, lw, lh, orient);
+                                        let lxi = lx.round() as i32;
+                                        let lyi = ly.round() as i32;
+                                        if lxi >= hx0 && lxi <= hx1 && lyi >= hy0 && lyi <= hy1 {
+                                            triggered = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        triggered
     }
 }
 
@@ -1851,6 +2462,88 @@ pub fn run_offline_ppm(
     0
 }
 
+#[allow(clippy::too_many_arguments)]
+fn present_drm_frame(
+    dctx: &mut KmsDisplay,
+    can_pageflip: &mut bool,
+    canvas: &[u32],
+    lw: u32,
+    lh: u32,
+    pw: u32,
+    ph: u32,
+    orient: PanelOrient,
+) {
+    let back = dctx.front ^ 1;
+    {
+        let back_slice = unsafe {
+            std::slice::from_raw_parts_mut(dctx.fb[back].map, dctx.fb[back].size as usize)
+        };
+        blit_to_drm_fb(
+            back_slice,
+            dctx.fb[back].stride as usize,
+            pw,
+            ph,
+            canvas,
+            lw,
+            lh,
+            orient,
+        );
+    }
+
+    if *can_pageflip {
+        let mut pending = true;
+        let r = unsafe {
+            drm_ffi::drmModePageFlip(
+                dctx.fd,
+                dctx.crtc_id,
+                dctx.fb[back].fb_id,
+                drm_ffi::DRM_MODE_PAGE_FLIP_EVENT,
+                &mut pending as *mut bool as *mut c_void,
+            )
+        };
+        if r == 0 {
+            if wait_page_flip(dctx.fd, &mut pending, 200) {
+                dctx.front = back;
+            } else if G_STOP.load(Ordering::SeqCst) {
+                let _ = wait_page_flip(dctx.fd, &mut pending, 40);
+            }
+            return;
+        }
+        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        if err == libc::EBUSY {
+            sleep_ms(4);
+            return;
+        }
+        *can_pageflip = false;
+    }
+
+    if unsafe {
+        drm_ffi::drmModeSetCrtc(
+            dctx.fd,
+            dctx.crtc_id,
+            dctx.fb[back].fb_id,
+            0,
+            0,
+            &mut dctx.conn_id,
+            1,
+            &mut dctx.mode,
+        )
+    } == 0
+    {
+        unsafe {
+            let _ = drm_ffi::drmModeDirtyFB(dctx.fd, dctx.fb[back].fb_id, ptr::null_mut(), 0);
+        }
+        dctx.front = back;
+    }
+    sleep_ms(16);
+}
+
+enum ShutdownKillAnim {
+    None,
+    Angry { unit_name: String, until_us: u64 },
+    Exhale { until_us: u64 },
+}
+
 pub fn run_drm_transition(
     cfg: &DissolveConfig,
     raw_bmp: Option<&BmpImage>,
@@ -1865,7 +2558,7 @@ pub fn run_drm_transition(
         if cfg.card_path.is_some() {
             return 1;
         }
-        // Never block boot if no dumb-buffer display is attached
+        // Never block boot/shutdown if no dumb-buffer display is attached
         notify_systemd_ready(cfg.ready_fd);
         return 0;
     };
@@ -1886,11 +2579,11 @@ pub fn run_drm_transition(
         (pw, ph)
     };
 
-    let (room, poses) = cfg.resolve_room_and_poses();
+    let (theme, room, poses) = cfg.resolve_theme_room_and_poses();
     let hints = parse_kmscon_conf(&cfg.theme_dir.join("kmscon/tty1/kmscon.conf"));
     let geom = compute_kmscon_geom(lw, lh, hints);
     let dot_radius = cfg.dot_radius_override.unwrap_or(geom.dot_radius);
-    let dest_dots = build_dest_dots(lw, lh, &geom, poses.as_ref());
+    let mut dest_dots = build_dest_dots(lw, lh, &geom, poses.as_ref());
 
     let mut owned_log_bmp: Option<BmpImage> = None;
     let mut log_xoff = 0i32;
@@ -1898,16 +2591,22 @@ pub fn run_drm_transition(
 
     if !cfg.shutdown_mode {
         if let Some(img) = raw_bmp {
+            // Keep the ACPI BGRT BMP upright (never 90°-rotate an upright BGRT image!)
+            owned_log_bmp = Some(img.clone());
             if from_sysfs_bgrt && cfg.xoffset.is_none() && cfg.yoffset.is_none() {
-                let px0 = sys_xoff.unwrap_or((pw as i32 - img.width as i32) / 2);
-                let py0 = sys_yoff.unwrap_or((ph as i32 - img.height as i32) / 2);
-                let (rot_img, lx, ly) =
-                    unrotate_physical_bgrt_to_logical(img, px0, py0, pw, ph, orient);
-                owned_log_bmp = Some(rot_img);
+                let (lx, ly) = resolve_bgrt_logical_offsets(
+                    img.width,
+                    img.height,
+                    sys_xoff,
+                    sys_yoff,
+                    pw,
+                    ph,
+                    orient,
+                    bgrt_status,
+                );
                 log_xoff = lx;
                 log_yoff = ly;
             } else {
-                owned_log_bmp = Some(img.clone());
                 log_xoff = cfg
                     .xoffset
                     .or(sys_xoff)
@@ -1920,41 +2619,380 @@ pub fn run_drm_transition(
         }
     }
 
-    let boot_stars = if cfg.shutdown_mode {
-        Vec::new()
-    } else {
-        build_boot_particles(owned_log_bmp.as_ref(), log_xoff, log_yoff, lw, lh, &dest_dots)
-    };
-    let shutdown_stars = if cfg.shutdown_mode {
-        build_shutdown_particles(lw, lh, &dest_dots, 920)
-    } else {
-        Vec::new()
-    };
-
     let mut canvas = vec![0u32; (lw * lh) as usize];
 
     unsafe {
         let _ = drm_ffi::drmModeSetCursor(dctx.fd, dctx.crtc_id, 0, 0, 0);
     }
 
+    let mut notified_ready = false;
+    let mut can_pageflip = true;
+
+    if cfg.shutdown_mode {
+        let init_us = monotonic_usec();
+        let mut job_watcher = ShutdownJobWatcher::connect(init_us);
+        let mut cur_stopping: Vec<StoppingUnitInfo> = job_watcher
+            .as_mut()
+            .and_then(|w| w.poll_stopping_units(init_us))
+            .unwrap_or_default();
+
+        // Present initial frame immediately via SetCrtc
+        dctx.front = 0;
+        if cur_stopping.is_empty() {
+            let init_stars = build_shutdown_particles(lw, lh, &dest_dots, 920);
+            render_shutdown_frame(&mut canvas, lw, lh, &room, dot_radius, &init_stars, 0.0);
+        } else {
+            let _ = render_shutdown_wait_frame(
+                &mut canvas,
+                lw,
+                lh,
+                &geom,
+                &room,
+                theme.warn_amber,
+                theme.err_coral,
+                dot_radius,
+                poses.as_ref(),
+                &ShutdownWaitVisual::CalmSleep,
+                0.0,
+            );
+        }
+
+        {
+            let fb0_slice = unsafe {
+                std::slice::from_raw_parts_mut(dctx.fb[0].map, dctx.fb[0].size as usize)
+            };
+            blit_to_drm_fb(
+                fb0_slice,
+                dctx.fb[0].stride as usize,
+                pw,
+                ph,
+                &canvas,
+                lw,
+                lh,
+                orient,
+            );
+        }
+        if unsafe {
+            drm_ffi::drmModeSetCrtc(
+                dctx.fd,
+                dctx.crtc_id,
+                dctx.fb[0].fb_id,
+                0,
+                0,
+                &mut dctx.conn_id,
+                1,
+                &mut dctx.mode,
+            )
+        } != 0
+        {
+            eprintln!("bgrt-dissolve: drmModeSetCrtc failed");
+            notify_systemd_ready(cfg.ready_fd);
+            return if cfg.card_path.is_some() { 1 } else { 0 };
+        }
+
+        notify_systemd_ready(cfg.ready_fd);
+        notified_ready = true;
+
+        // Interactive Shutdown Waiting Path while slow stop jobs are active (hard cap 18.0s)
+        if !cur_stopping.is_empty() {
+            let wait_start_us = monotonic_usec();
+            let hard_cap_us: u64 = 18_000_000;
+            let mut last_poll_us = wait_start_us;
+            let mut evdev: Option<EvdevKillListener> = None;
+            let mut killed_units: HashSet<String> = HashSet::new();
+            let mut kill_anim = ShutdownKillAnim::None;
+            let mut end_pose = ("closed", 0i32);
+
+            while !G_STOP.load(Ordering::SeqCst) {
+                let now_us = monotonic_usec();
+                let wait_elapsed_us = now_us.saturating_sub(wait_start_us);
+                if wait_elapsed_us >= hard_cap_us {
+                    break;
+                }
+                let anim_sec = wait_elapsed_us as f32 / 1_000_000.0;
+
+                if now_us.saturating_sub(last_poll_us) >= 90_000 {
+                    last_poll_us = now_us;
+                    match job_watcher.as_mut().and_then(|w| w.poll_stopping_units(now_us)) {
+                        Some(list) => cur_stopping = list,
+                        None => {
+                            job_watcher = None;
+                            cur_stopping.clear();
+                        }
+                    }
+                }
+
+                match &kill_anim {
+                    ShutdownKillAnim::Angry {
+                        unit_name,
+                        until_us,
+                    } => {
+                        let uname_copy = unit_name.clone();
+                        let until = *until_us;
+                        let _ = render_shutdown_wait_frame(
+                            &mut canvas,
+                            lw,
+                            lh,
+                            &geom,
+                            &room,
+                            theme.warn_amber,
+                            theme.err_coral,
+                            dot_radius,
+                            poses.as_ref(),
+                            &ShutdownWaitVisual::AngryKill {
+                                unit_name: &uname_copy,
+                            },
+                            anim_sec,
+                        );
+                        if let Some(ev) = &mut evdev {
+                            let _ = ev.poll_kill_trigger(lw, lh, orient, None, false);
+                        }
+                        present_drm_frame(
+                            &mut dctx,
+                            &mut can_pageflip,
+                            &canvas,
+                            lw,
+                            lh,
+                            pw,
+                            ph,
+                            orient,
+                        );
+                        if monotonic_usec() >= until {
+                            kill_anim = ShutdownKillAnim::Exhale {
+                                until_us: monotonic_usec() + 350_000,
+                            };
+                        }
+                        continue;
+                    }
+                    ShutdownKillAnim::Exhale { until_us } => {
+                        let until = *until_us;
+                        end_pose = ("exhale_close", 1);
+                        let _ = render_shutdown_wait_frame(
+                            &mut canvas,
+                            lw,
+                            lh,
+                            &geom,
+                            &room,
+                            theme.warn_amber,
+                            theme.err_coral,
+                            dot_radius,
+                            poses.as_ref(),
+                            &ShutdownWaitVisual::ExhaleRelief,
+                            anim_sec,
+                        );
+                        if let Some(ev) = &mut evdev {
+                            let _ = ev.poll_kill_trigger(lw, lh, orient, None, false);
+                        }
+                        present_drm_frame(
+                            &mut dctx,
+                            &mut can_pageflip,
+                            &canvas,
+                            lw,
+                            lh,
+                            pw,
+                            ph,
+                            orient,
+                        );
+                        if monotonic_usec() >= until {
+                            kill_anim = ShutdownKillAnim::None;
+                            if let Some(w) = &mut job_watcher {
+                                cur_stopping =
+                                    w.poll_stopping_units(monotonic_usec()).unwrap_or_default();
+                            }
+                            if cur_stopping.is_empty() {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    ShutdownKillAnim::None => {}
+                }
+
+                if cur_stopping.is_empty() {
+                    break;
+                }
+
+                let top = cur_stopping[0].clone();
+                let show_jito = top.elapsed_sec >= 2.0 || wait_elapsed_us >= 2_000_000;
+
+                if !show_jito {
+                    end_pose = ("closed", 0);
+                    let _ = render_shutdown_wait_frame(
+                        &mut canvas,
+                        lw,
+                        lh,
+                        &geom,
+                        &room,
+                        theme.warn_amber,
+                        theme.err_coral,
+                        dot_radius,
+                        poses.as_ref(),
+                        &ShutdownWaitVisual::CalmSleep,
+                        anim_sec,
+                    );
+                } else {
+                    end_pose = ("jito", 0);
+                    if evdev.is_none() {
+                        evdev = Some(EvdevKillListener::open_all());
+                    }
+                    let hitbox = render_shutdown_wait_frame(
+                        &mut canvas,
+                        lw,
+                        lh,
+                        &geom,
+                        &room,
+                        theme.warn_amber,
+                        theme.err_coral,
+                        dot_radius,
+                        poses.as_ref(),
+                        &ShutdownWaitVisual::JitoStuck {
+                            unit_name: &top.name,
+                            elapsed_sec: top.elapsed_sec,
+                        },
+                        anim_sec,
+                    );
+
+                    let manual_kill = evdev
+                        .as_mut()
+                        .map(|ev| ev.poll_kill_trigger(lw, lh, orient, hitbox, true))
+                        .unwrap_or(false);
+                    let timeout_kill =
+                        top.elapsed_sec >= 12.0 && !killed_units.contains(&top.name);
+
+                    if manual_kill || timeout_kill {
+                        if let Some(w) = &mut job_watcher {
+                            if timeout_kill {
+                                for u in &cur_stopping {
+                                    if u.elapsed_sec >= 12.0 || u.name == top.name {
+                                        w.kill_unit(u);
+                                        killed_units.insert(u.name.clone());
+                                    }
+                                }
+                            } else {
+                                w.kill_unit(&top);
+                                killed_units.insert(top.name.clone());
+                            }
+                        } else if top.name.ends_with(".mount") {
+                            crate::sdbus::abort_fuse_and_detach_mount(
+                                &top.name,
+                                top.where_mount.as_deref(),
+                            );
+                            killed_units.insert(top.name.clone());
+                        }
+                        kill_anim = ShutdownKillAnim::Angry {
+                            unit_name: top.name.clone(),
+                            until_us: monotonic_usec() + 450_000,
+                        };
+                    }
+                }
+
+                present_drm_frame(
+                    &mut dctx,
+                    &mut can_pageflip,
+                    &canvas,
+                    lw,
+                    lh,
+                    pw,
+                    ph,
+                    orient,
+                );
+            }
+
+            // Build convergence particles from whichever pose just finished on screen
+            let mut final_dots =
+                build_portrait_pose_dots(&geom, poses.as_ref(), end_pose.0, end_pose.1);
+            final_dots.extend(build_sky_ember_dots(&geom, 0.0));
+            if !final_dots.is_empty() {
+                dest_dots = final_dots;
+            }
+        }
+
+        // Play the smooth 650ms inward star-convergence animation to pure #000000
+        let shutdown_stars = build_shutdown_particles(lw, lh, &dest_dots, 920);
+        let t_conv_start = monotonic_usec();
+        let dur_us = (cfg.duration_ms.max(1) as u64) * 1_000;
+        let mut finished_final = false;
+
+        while !G_STOP.load(Ordering::SeqCst) && !finished_final {
+            let elapsed_us = monotonic_usec().saturating_sub(t_conv_start);
+            let progress = if elapsed_us >= dur_us {
+                finished_final = true;
+                1.0
+            } else {
+                (elapsed_us as f32) / (dur_us as f32)
+            };
+            render_shutdown_frame(
+                &mut canvas,
+                lw,
+                lh,
+                &room,
+                dot_radius,
+                &shutdown_stars,
+                progress,
+            );
+            present_drm_frame(
+                &mut dctx,
+                &mut can_pageflip,
+                &canvas,
+                lw,
+                lh,
+                pw,
+                ph,
+                orient,
+            );
+        }
+
+        // Guarantee pure #000000 is committed on the active DRM framebuffer before returning
+        if !finished_final {
+            canvas.fill(0);
+            present_drm_frame(
+                &mut dctx,
+                &mut can_pageflip,
+                &canvas,
+                lw,
+                lh,
+                pw,
+                ph,
+                orient,
+            );
+        }
+
+        if dctx.is_master {
+            unsafe {
+                drm_ffi::drmDropMaster(dctx.fd);
+            }
+            dctx.is_master = false;
+        }
+        if !notified_ready {
+            notify_systemd_ready(cfg.ready_fd);
+        }
+        return 0;
+    }
+
+    // Boot transition path
+    let boot_stars = build_boot_particles(
+        owned_log_bmp.as_ref(),
+        log_xoff,
+        log_yoff,
+        lw,
+        lh,
+        &dest_dots,
+    );
+
     // Frame 0 presented via SetCrtc before starting clock
     dctx.front = 0;
-    if cfg.shutdown_mode {
-        render_shutdown_frame(&mut canvas, lw, lh, &room, dot_radius, &shutdown_stars, 0.0);
-    } else {
-        render_boot_frame(
-            &mut canvas,
-            lw,
-            lh,
-            &room,
-            dot_radius,
-            owned_log_bmp.as_ref(),
-            log_xoff,
-            log_yoff,
-            &boot_stars,
-            0.0,
-        );
-    }
+    render_boot_frame(
+        &mut canvas,
+        lw,
+        lh,
+        &room,
+        dot_radius,
+        owned_log_bmp.as_ref(),
+        log_xoff,
+        log_yoff,
+        &boot_stars,
+        0.0,
+    );
 
     {
         let fb0_slice =
@@ -1991,7 +3029,6 @@ pub fn run_drm_transition(
 
     let t_start_us = monotonic_usec();
     let dur_us = (cfg.duration_ms.max(1) as u64) * 1_000;
-    let mut can_pageflip = true;
     let mut finished_final = false;
 
     while !G_STOP.load(Ordering::SeqCst) && !finished_final {
@@ -2003,95 +3040,29 @@ pub fn run_drm_transition(
             (elapsed_us as f32) / (dur_us as f32)
         };
 
-        let back = dctx.front ^ 1;
-        if cfg.shutdown_mode {
-            render_shutdown_frame(
-                &mut canvas,
-                lw,
-                lh,
-                &room,
-                dot_radius,
-                &shutdown_stars,
-                progress,
-            );
-        } else {
-            render_boot_frame(
-                &mut canvas,
-                lw,
-                lh,
-                &room,
-                dot_radius,
-                owned_log_bmp.as_ref(),
-                log_xoff,
-                log_yoff,
-                &boot_stars,
-                progress,
-            );
-        }
+        render_boot_frame(
+            &mut canvas,
+            lw,
+            lh,
+            &room,
+            dot_radius,
+            owned_log_bmp.as_ref(),
+            log_xoff,
+            log_yoff,
+            &boot_stars,
+            progress,
+        );
 
-        {
-            let back_slice = unsafe {
-                std::slice::from_raw_parts_mut(dctx.fb[back].map, dctx.fb[back].size as usize)
-            };
-            blit_to_drm_fb(
-                back_slice,
-                dctx.fb[back].stride as usize,
-                pw,
-                ph,
-                &canvas,
-                lw,
-                lh,
-                orient,
-            );
-        }
-
-        if can_pageflip {
-            let mut pending = true;
-            let r = unsafe {
-                drm_ffi::drmModePageFlip(
-                    dctx.fd,
-                    dctx.crtc_id,
-                    dctx.fb[back].fb_id,
-                    drm_ffi::DRM_MODE_PAGE_FLIP_EVENT,
-                    &mut pending as *mut bool as *mut c_void,
-                )
-            };
-            if r == 0 {
-                if wait_page_flip(dctx.fd, &mut pending, 200) {
-                    dctx.front = back;
-                } else if G_STOP.load(Ordering::SeqCst) {
-                    let _ = wait_page_flip(dctx.fd, &mut pending, 40);
-                    break;
-                }
-                continue;
-            }
-            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-            if err == libc::EBUSY {
-                sleep_ms(4);
-                continue;
-            }
-            can_pageflip = false;
-        }
-
-        if unsafe {
-            drm_ffi::drmModeSetCrtc(
-                dctx.fd,
-                dctx.crtc_id,
-                dctx.fb[back].fb_id,
-                0,
-                0,
-                &mut dctx.conn_id,
-                1,
-                &mut dctx.mode,
-            )
-        } == 0
-        {
-            unsafe {
-                let _ = drm_ffi::drmModeDirtyFB(dctx.fd, dctx.fb[back].fb_id, ptr::null_mut(), 0);
-            }
-            dctx.front = back;
-        }
-        sleep_ms(16);
+        present_drm_frame(
+            &mut dctx,
+            &mut can_pageflip,
+            &canvas,
+            lw,
+            lh,
+            pw,
+            ph,
+            orient,
+        );
     }
 
     if dctx.is_master {
@@ -2101,7 +3072,9 @@ pub fn run_drm_transition(
         dctx.is_master = false;
     }
 
-    notify_systemd_ready(cfg.ready_fd);
+    if !notified_ready {
+        notify_systemd_ready(cfg.ready_fd);
+    }
 
     if cfg.hold_until_signal && !cfg.shutdown_mode && !G_STOP.load(Ordering::SeqCst) {
         let hold_start_us = monotonic_usec();

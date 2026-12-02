@@ -98,6 +98,11 @@ mod ffi {
             member: *const c_char,
         ) -> c_int;
         pub fn sd_bus_message_unref(m: *mut sd_bus_message) -> *mut sd_bus_message;
+        pub fn sd_bus_message_append_basic(
+            m: *mut sd_bus_message,
+            type_: c_char,
+            p: *const c_void,
+        ) -> c_int;
         pub fn sd_bus_message_append_strv(m: *mut sd_bus_message, l: *const *const c_char) -> c_int;
         pub fn sd_bus_call(
             bus: *mut sd_bus,
@@ -746,5 +751,633 @@ impl SystemdBootObserver {
             activating,
             failed,
         })
+    }
+}
+
+// ============================================================================
+// Login1 Power Actions (Greeter top-right inline power strip)
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerAction {
+    Sleep,
+    Reboot,
+    PowerOff,
+}
+
+impl PowerAction {
+    pub const ALL: [Self; 3] = [Self::Sleep, Self::Reboot, Self::PowerOff];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sleep => "sleep",
+            Self::Reboot => "reboot",
+            Self::PowerOff => "poweroff",
+        }
+    }
+
+    pub fn login1_method(self) -> &'static CStr {
+        match self {
+            Self::Sleep => c"Suspend",
+            Self::Reboot => c"Reboot",
+            Self::PowerOff => c"PowerOff",
+        }
+    }
+}
+
+pub fn trigger_login1_power_action(action: PowerAction) -> Result<(), String> {
+    let mut bus: *mut ffi::sd_bus = ptr::null_mut();
+    let rc = unsafe { ffi::sd_bus_open_system(&mut bus) };
+    if rc < 0 || bus.is_null() {
+        return Err(format!("sd_bus_open_system failed: {rc}"));
+    }
+
+    let res = unsafe {
+        let mut call: *mut ffi::sd_bus_message = ptr::null_mut();
+        let rc_new = ffi::sd_bus_message_new_method_call(
+            bus,
+            &mut call,
+            c"org.freedesktop.login1".as_ptr(),
+            c"/org/freedesktop/login1".as_ptr(),
+            c"org.freedesktop.login1.Manager".as_ptr(),
+            action.login1_method().as_ptr(),
+        );
+        if rc_new < 0 || call.is_null() {
+            Err(format!("sd_bus_message_new_method_call failed: {rc_new}"))
+        } else {
+            let _call_guard = BusMsg(call);
+            let interactive: c_int = 1;
+            let _ = ffi::sd_bus_message_append_basic(
+                call,
+                b'b' as c_char,
+                &interactive as *const c_int as *const c_void,
+            );
+            let mut err = BusError::new();
+            let mut reply: *mut ffi::sd_bus_message = ptr::null_mut();
+            let rc_call = ffi::sd_bus_call(bus, call, 3_000_000, &mut err.0, &mut reply);
+            let _reply_guard = BusMsg(reply);
+            if rc_call < 0 {
+                Err(format!("login1 {:?} call failed: {rc_call}", action))
+            } else {
+                Ok(())
+            }
+        }
+    };
+
+    unsafe {
+        ffi::sd_bus_flush_close_unref(bus);
+    }
+    res
+}
+
+/// Ensure `user-runtime-dir@{uid}.service` and `user@{uid}.service` are started via systemd D-Bus.
+/// Used as a safety net when `kmscon-stage` runs inside a `greetd` greeter session scope where
+/// `pam_systemd.so` may skip `CreateSession` with `AlreadySessionMember`.
+pub fn start_systemd_user_runtime(uid: u32) {
+    let mut bus: *mut ffi::sd_bus = ptr::null_mut();
+    if unsafe { ffi::sd_bus_open_system(&mut bus) } < 0 || bus.is_null() {
+        return;
+    }
+
+    unsafe {
+        for unit in [
+            format!("user-runtime-dir@{uid}.service"),
+            format!("user@{uid}.service"),
+        ] {
+            let Ok(c_unit) = CString::new(unit) else {
+                continue;
+            };
+            let mut call: *mut ffi::sd_bus_message = ptr::null_mut();
+            if ffi::sd_bus_message_new_method_call(
+                bus,
+                &mut call,
+                SYSTEMD_DEST.as_ptr(),
+                SYSTEMD_PATH.as_ptr(),
+                MGR_IFACE.as_ptr(),
+                c"StartUnit".as_ptr(),
+            ) >= 0
+                && !call.is_null()
+            {
+                let _call_guard = BusMsg(call);
+                let c_mode = c"replace";
+                let _ = ffi::sd_bus_message_append_basic(
+                    call,
+                    b's' as c_char,
+                    c_unit.as_ptr() as *const c_void,
+                );
+                let _ = ffi::sd_bus_message_append_basic(
+                    call,
+                    b's' as c_char,
+                    c_mode.as_ptr() as *const c_void,
+                );
+                let mut err = BusError::new();
+                let mut reply: *mut ffi::sd_bus_message = ptr::null_mut();
+                let _ = ffi::sd_bus_call(bus, call, 1_500_000, &mut err.0, &mut reply);
+                let _reply_guard = BusMsg(reply);
+            }
+        }
+        ffi::sd_bus_flush_close_unref(bus);
+    }
+}
+
+// ============================================================================
+// Shutdown Stop-Job Watcher & Unit / FUSE / Mount Force-Kill
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoppingUnitInfo {
+    pub name: String,
+    pub elapsed_sec: f64,
+    pub where_mount: Option<String>,
+}
+
+pub fn is_ignored_shutdown_unit(name: &str) -> bool {
+    let n = name.trim();
+    if n.is_empty() {
+        return true;
+    }
+    if n.ends_with(".target")
+        || n.ends_with(".slice")
+        || n.ends_with(".device")
+        || n.ends_with(".timer")
+        || n.ends_with(".path")
+        || n.ends_with(".socket")
+    {
+        return true;
+    }
+    if n.starts_with("systemd-")
+        || n.starts_with("kmsconvt@")
+        || n.starts_with("getty@")
+        || n.starts_with("autovt@")
+    {
+        return true;
+    }
+    matches!(
+        n,
+        "kmscon-shutdown.service"
+            | "bgrt-dissolve.service"
+            | "greetd.service"
+            | "display-manager.service"
+            | "dbus.service"
+            | "dbus-broker.service"
+    )
+}
+
+pub fn unescape_systemd_mount_unit(unit_name: &str) -> Option<String> {
+    let stem = unit_name.strip_suffix(".mount")?;
+    if stem.is_empty() || stem == "-" {
+        return Some("/".to_string());
+    }
+    let mut bytes = Vec::with_capacity(stem.len() + 1);
+    bytes.push(b'/');
+    let raw = stem.as_bytes();
+    let mut i = 0usize;
+    while i < raw.len() {
+        if raw[i] == b'-' {
+            bytes.push(b'/');
+            i += 1;
+        } else if raw[i] == b'\\' && i + 3 < raw.len() && raw[i + 1] == b'x' {
+            if let Ok(hex_str) = std::str::from_utf8(&raw[i + 2..i + 4]) {
+                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
+                    bytes.push(val);
+                    i += 4;
+                    continue;
+                }
+            }
+            bytes.push(raw[i]);
+            i += 1;
+        } else {
+            bytes.push(raw[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
+
+pub fn is_protected_mount_path(path: &str) -> bool {
+    let p = path.trim_end_matches('/');
+    matches!(
+        p,
+        "" | "/" | "/nix" | "/nix/store" | "/proc" | "/sys" | "/dev" | "/run" | "/boot"
+    )
+}
+
+pub fn abort_fuse_and_detach_mount(unit_name: &str, where_mount: Option<&str>) {
+    if let Ok(entries) = std::fs::read_dir("/sys/fs/fuse/connections") {
+        for entry in entries.flatten() {
+            let abort_file = entry.path().join("abort");
+            let _ = std::fs::write(abort_file, b"1\n");
+        }
+    }
+
+    let resolved = where_mount
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .or_else(|| unescape_systemd_mount_unit(unit_name));
+
+    if let Some(mpath) = resolved {
+        if !is_protected_mount_path(&mpath) {
+            if let Ok(c_path) = CString::new(mpath) {
+                unsafe {
+                    let _ = libc::umount2(c_path.as_ptr(), libc::MNT_DETACH);
+                }
+            }
+        }
+    }
+}
+
+pub struct ShutdownJobWatcher {
+    bus: *mut ffi::sd_bus,
+    created_usec: u64,
+    first_seen_usec: HashMap<String, u64>,
+}
+
+impl Drop for ShutdownJobWatcher {
+    fn drop(&mut self) {
+        if !self.bus.is_null() {
+            unsafe {
+                ffi::sd_bus_flush_close_unref(self.bus);
+            }
+            self.bus = ptr::null_mut();
+        }
+    }
+}
+
+impl ShutdownJobWatcher {
+    pub fn connect(now_usec: u64) -> Option<Self> {
+        let mut bus: *mut ffi::sd_bus = ptr::null_mut();
+        let rc = unsafe { ffi::sd_bus_open_system(&mut bus) };
+        if rc < 0 || bus.is_null() {
+            return None;
+        }
+        Some(Self {
+            bus,
+            created_usec: now_usec,
+            first_seen_usec: HashMap::new(),
+        })
+    }
+
+    fn get_prop_string(&self, path: &CStr, iface: &CStr, prop: &CStr) -> Option<String> {
+        let mut err = BusError::new();
+        let mut ptr_str: *mut c_char = ptr::null_mut();
+        let rc = unsafe {
+            ffi::sd_bus_get_property_string(
+                self.bus,
+                SYSTEMD_DEST.as_ptr(),
+                path.as_ptr(),
+                iface.as_ptr(),
+                prop.as_ptr(),
+                &mut err.0,
+                &mut ptr_str,
+            )
+        };
+        if rc < 0 || ptr_str.is_null() {
+            return None;
+        }
+        let s = unsafe { CStr::from_ptr(ptr_str) }.to_string_lossy().into_owned();
+        unsafe { libc::free(ptr_str as *mut c_void) };
+        Some(s)
+    }
+
+    fn get_prop_u64(&self, path: &CStr, iface: &CStr, prop: &CStr) -> Option<u64> {
+        let mut err = BusError::new();
+        let mut val: u64 = 0;
+        let rc = unsafe {
+            ffi::sd_bus_get_property_trivial(
+                self.bus,
+                SYSTEMD_DEST.as_ptr(),
+                path.as_ptr(),
+                iface.as_ptr(),
+                prop.as_ptr(),
+                &mut err.0,
+                b't' as c_char,
+                &mut val as *mut u64 as *mut c_void,
+            )
+        };
+        (rc >= 0).then_some(val)
+    }
+
+    /// Poll currently stopping units (`ListJobs` running `stop` jobs + `deactivating` units).
+    /// Returns `None` if D-Bus has disconnected/exited, or `Some(sorted_stopping_units)`.
+    pub fn poll_stopping_units(&mut self, now_usec: u64) -> Option<Vec<StoppingUnitInfo>> {
+        if self.bus.is_null() {
+            return None;
+        }
+
+        // Map of unit_name -> (unit_object_path, known_deactivating)
+        let mut candidates: HashMap<String, (String, bool)> = HashMap::new();
+
+        unsafe {
+            // 1) Query running `stop` jobs via Manager.ListJobs -> a(usssoo)
+            let mut call: *mut ffi::sd_bus_message = ptr::null_mut();
+            if ffi::sd_bus_message_new_method_call(
+                self.bus,
+                &mut call,
+                SYSTEMD_DEST.as_ptr(),
+                SYSTEMD_PATH.as_ptr(),
+                MGR_IFACE.as_ptr(),
+                c"ListJobs".as_ptr(),
+            ) < 0
+                || call.is_null()
+            {
+                ffi::sd_bus_flush_close_unref(self.bus);
+                self.bus = ptr::null_mut();
+                return None;
+            }
+            {
+                let _call_guard = BusMsg(call);
+                let mut err = BusError::new();
+                let mut reply: *mut ffi::sd_bus_message = ptr::null_mut();
+                if ffi::sd_bus_call(self.bus, call, 400_000, &mut err.0, &mut reply) < 0
+                    || reply.is_null()
+                {
+                    ffi::sd_bus_flush_close_unref(self.bus);
+                    self.bus = ptr::null_mut();
+                    return None;
+                }
+                let _reply_guard = BusMsg(reply);
+                if ffi::sd_bus_message_enter_container(
+                    reply,
+                    b'a' as c_char,
+                    c"(usssoo)".as_ptr(),
+                ) >= 0
+                {
+                    while ffi::sd_bus_message_enter_container(
+                        reply,
+                        b'r' as c_char,
+                        c"usssoo".as_ptr(),
+                    ) > 0
+                    {
+                        let mut job_id: u32 = 0;
+                        let mut p_uname: *const c_char = ptr::null();
+                        let mut p_jtype: *const c_char = ptr::null();
+                        let mut p_state: *const c_char = ptr::null();
+                        let mut p_jpath: *const c_char = ptr::null();
+                        let mut p_upath: *const c_char = ptr::null();
+
+                        let ok = ffi::sd_bus_message_read_basic(
+                            reply,
+                            b'u' as c_char,
+                            &mut job_id as *mut _ as *mut c_void,
+                        ) >= 0
+                            && ffi::sd_bus_message_read_basic(
+                                reply,
+                                b's' as c_char,
+                                &mut p_uname as *mut _ as *mut c_void,
+                            ) >= 0
+                            && ffi::sd_bus_message_read_basic(
+                                reply,
+                                b's' as c_char,
+                                &mut p_jtype as *mut _ as *mut c_void,
+                            ) >= 0
+                            && ffi::sd_bus_message_read_basic(
+                                reply,
+                                b's' as c_char,
+                                &mut p_state as *mut _ as *mut c_void,
+                            ) >= 0
+                            && ffi::sd_bus_message_read_basic(
+                                reply,
+                                b'o' as c_char,
+                                &mut p_jpath as *mut _ as *mut c_void,
+                            ) >= 0
+                            && ffi::sd_bus_message_read_basic(
+                                reply,
+                                b'o' as c_char,
+                                &mut p_upath as *mut _ as *mut c_void,
+                            ) >= 0;
+
+                        let _ = ffi::sd_bus_message_exit_container(reply);
+                        if !ok
+                            || p_uname.is_null()
+                            || p_jtype.is_null()
+                            || p_state.is_null()
+                            || p_upath.is_null()
+                        {
+                            continue;
+                        }
+                        let jtype = CStr::from_ptr(p_jtype).to_str().unwrap_or("");
+                        let state = CStr::from_ptr(p_state).to_str().unwrap_or("");
+                        if jtype == "stop" && state == "running" {
+                            let uname = CStr::from_ptr(p_uname).to_string_lossy().into_owned();
+                            if !is_ignored_shutdown_unit(&uname) {
+                                let upath = CStr::from_ptr(p_upath).to_string_lossy().into_owned();
+                                candidates.insert(uname, (upath, false));
+                            }
+                        }
+                    }
+                    let _ = ffi::sd_bus_message_exit_container(reply);
+                }
+            }
+
+            // 2) Also include any `deactivating` units via Manager.ListUnitsByPatterns
+            let mut ucall: *mut ffi::sd_bus_message = ptr::null_mut();
+            if ffi::sd_bus_message_new_method_call(
+                self.bus,
+                &mut ucall,
+                SYSTEMD_DEST.as_ptr(),
+                SYSTEMD_PATH.as_ptr(),
+                MGR_IFACE.as_ptr(),
+                c"ListUnitsByPatterns".as_ptr(),
+            ) >= 0
+                && !ucall.is_null()
+            {
+                let _ucall_guard = BusMsg(ucall);
+                let states: [*const c_char; 2] = [c"deactivating".as_ptr(), ptr::null()];
+                let patterns: [*const c_char; 1] = [ptr::null()];
+                let _ = ffi::sd_bus_message_append_strv(ucall, states.as_ptr());
+                let _ = ffi::sd_bus_message_append_strv(ucall, patterns.as_ptr());
+
+                let mut err = BusError::new();
+                let mut ureply: *mut ffi::sd_bus_message = ptr::null_mut();
+                if ffi::sd_bus_call(self.bus, ucall, 400_000, &mut err.0, &mut ureply) >= 0
+                    && !ureply.is_null()
+                {
+                    let _ureply_guard = BusMsg(ureply);
+                    if ffi::sd_bus_message_enter_container(
+                        ureply,
+                        b'a' as c_char,
+                        c"(ssssssouso)".as_ptr(),
+                    ) >= 0
+                    {
+                        while ffi::sd_bus_message_enter_container(
+                            ureply,
+                            b'r' as c_char,
+                            c"ssssssouso".as_ptr(),
+                        ) > 0
+                        {
+                            let mut p_name: *const c_char = ptr::null();
+                            let mut p_desc: *const c_char = ptr::null();
+                            let mut p_load: *const c_char = ptr::null();
+                            let mut p_active: *const c_char = ptr::null();
+                            let mut p_sub: *const c_char = ptr::null();
+                            let mut p_follow: *const c_char = ptr::null();
+                            let mut p_obj: *const c_char = ptr::null();
+                            let mut job_id: u32 = 0;
+                            let mut p_jtype: *const c_char = ptr::null();
+                            let mut p_jpath: *const c_char = ptr::null();
+
+                            let ok = ffi::sd_bus_message_read_basic(
+                                ureply,
+                                b's' as c_char,
+                                &mut p_name as *mut _ as *mut c_void,
+                            ) >= 0
+                                && ffi::sd_bus_message_read_basic(
+                                    ureply,
+                                    b's' as c_char,
+                                    &mut p_desc as *mut _ as *mut c_void,
+                                ) >= 0
+                                && ffi::sd_bus_message_read_basic(
+                                    ureply,
+                                    b's' as c_char,
+                                    &mut p_load as *mut _ as *mut c_void,
+                                ) >= 0
+                                && ffi::sd_bus_message_read_basic(
+                                    ureply,
+                                    b's' as c_char,
+                                    &mut p_active as *mut _ as *mut c_void,
+                                ) >= 0
+                                && ffi::sd_bus_message_read_basic(
+                                    ureply,
+                                    b's' as c_char,
+                                    &mut p_sub as *mut _ as *mut c_void,
+                                ) >= 0
+                                && ffi::sd_bus_message_read_basic(
+                                    ureply,
+                                    b's' as c_char,
+                                    &mut p_follow as *mut _ as *mut c_void,
+                                ) >= 0
+                                && ffi::sd_bus_message_read_basic(
+                                    ureply,
+                                    b'o' as c_char,
+                                    &mut p_obj as *mut _ as *mut c_void,
+                                ) >= 0
+                                && ffi::sd_bus_message_read_basic(
+                                    ureply,
+                                    b'u' as c_char,
+                                    &mut job_id as *mut _ as *mut c_void,
+                                ) >= 0
+                                && ffi::sd_bus_message_read_basic(
+                                    ureply,
+                                    b's' as c_char,
+                                    &mut p_jtype as *mut _ as *mut c_void,
+                                ) >= 0
+                                && ffi::sd_bus_message_read_basic(
+                                    ureply,
+                                    b'o' as c_char,
+                                    &mut p_jpath as *mut _ as *mut c_void,
+                                ) >= 0;
+
+                            let _ = ffi::sd_bus_message_exit_container(ureply);
+                            if !ok || p_name.is_null() || p_obj.is_null() {
+                                continue;
+                            }
+                            let uname = CStr::from_ptr(p_name).to_string_lossy().into_owned();
+                            if !is_ignored_shutdown_unit(&uname) {
+                                let upath = CStr::from_ptr(p_obj).to_string_lossy().into_owned();
+                                candidates.insert(uname, (upath, true));
+                            }
+                        }
+                        let _ = ffi::sd_bus_message_exit_container(ureply);
+                    }
+                }
+            }
+        }
+
+        self.first_seen_usec
+            .retain(|k, _| candidates.contains_key(k));
+
+        let mut out = Vec::with_capacity(candidates.len());
+        let min_allowed_start = self.created_usec.saturating_sub(1_800_000);
+
+        for (uname, (upath, is_deactivating)) in candidates {
+            let c_path = CString::new(upath.as_str()).ok();
+            let start_usec = if let Some(&seen) = self.first_seen_usec.get(&uname) {
+                seen
+            } else {
+                let mut init_ts = now_usec;
+                if is_deactivating {
+                    if let Some(cp) = &c_path {
+                        if let Some(ts) =
+                            self.get_prop_u64(cp, UNIT_IFACE, c"StateChangeTimestampMonotonic")
+                        {
+                            if ts > 0 && ts <= now_usec {
+                                init_ts = ts.max(min_allowed_start);
+                            }
+                        }
+                    }
+                }
+                self.first_seen_usec.insert(uname.clone(), init_ts);
+                init_ts
+            };
+
+            let where_mount = if uname.ends_with(".mount") {
+                c_path
+                    .as_ref()
+                    .and_then(|cp| self.get_prop_string(cp, MNT_IFACE, c"Where"))
+            } else {
+                None
+            };
+
+            let elapsed_sec = now_usec.saturating_sub(start_usec) as f64 / 1_000_000.0;
+            out.push(StoppingUnitInfo {
+                name: uname,
+                elapsed_sec,
+                where_mount,
+            });
+        }
+
+        out.sort_by(|a, b| {
+            b.elapsed_sec
+                .total_cmp(&a.elapsed_sec)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        Some(out)
+    }
+
+    pub fn kill_unit(&mut self, unit: &StoppingUnitInfo) {
+        if !self.bus.is_null() {
+            if let Ok(c_name) = CString::new(unit.name.as_str()) {
+                unsafe {
+                    let mut call: *mut ffi::sd_bus_message = ptr::null_mut();
+                    if ffi::sd_bus_message_new_method_call(
+                        self.bus,
+                        &mut call,
+                        SYSTEMD_DEST.as_ptr(),
+                        SYSTEMD_PATH.as_ptr(),
+                        MGR_IFACE.as_ptr(),
+                        c"KillUnit".as_ptr(),
+                    ) >= 0
+                        && !call.is_null()
+                    {
+                        let _call_guard = BusMsg(call);
+                        let c_whom = c"all";
+                        let sig: i32 = 9;
+                        let _ = ffi::sd_bus_message_append_basic(
+                            call,
+                            b's' as c_char,
+                            c_name.as_ptr() as *const c_void,
+                        );
+                        let _ = ffi::sd_bus_message_append_basic(
+                            call,
+                            b's' as c_char,
+                            c_whom.as_ptr() as *const c_void,
+                        );
+                        let _ = ffi::sd_bus_message_append_basic(
+                            call,
+                            b'i' as c_char,
+                            &sig as *const i32 as *const c_void,
+                        );
+                        let mut err = BusError::new();
+                        let mut reply: *mut ffi::sd_bus_message = ptr::null_mut();
+                        let _ = ffi::sd_bus_call(self.bus, call, 400_000, &mut err.0, &mut reply);
+                        let _reply_guard = BusMsg(reply);
+                    }
+                }
+            }
+        }
+
+        if unit.name.ends_with(".mount") {
+            abort_fuse_and_detach_mount(&unit.name, unit.where_mount.as_deref());
+        }
     }
 }

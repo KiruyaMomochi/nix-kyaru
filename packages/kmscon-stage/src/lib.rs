@@ -11,12 +11,16 @@ mod tests {
     use crate::common::{compute_kmscon_geom, lerp_rgb, parse_kmscon_conf, Rgb};
     use crate::dissolve::{
         blit_to_drm_fb, build_boot_particles, build_dest_dots, build_shutdown_particles,
-        load_bmp_from_bytes, pack_xrgb, render_boot_frame, render_shutdown_frame, run_cli,
-        unrotate_physical_bgrt_to_logical, BmpImage, PanelOrient,
+        load_bmp_from_bytes, map_touch_to_logical, pack_xrgb, render_boot_frame,
+        render_shutdown_frame, render_shutdown_wait_frame, resolve_bgrt_logical_offsets, run_cli,
+        BmpImage, PanelOrient, ShutdownWaitVisual,
     };
     use crate::greetd::{load_wayland_desktop_session, GreetdClient};
-    use crate::pam::drain_pam_envlist;
-    use crate::sdbus::{BootStateSnapshot, TrackedUnit};
+    use crate::pam::{drain_pam_envlist, finalize_child_env, prepare_pam_env_vars};
+    use crate::sdbus::{
+        is_ignored_shutdown_unit, is_protected_mount_path, unescape_systemd_mount_unit,
+        BootStateSnapshot, PowerAction, TrackedUnit,
+    };
     use crate::stage::{
         parse_ansi_input, FocusField, KmsconStageApp, StageConfig, StageMode,
     };
@@ -584,41 +588,83 @@ mod tests {
         let geom_saren = compute_kmscon_geom(2560, 1600, hints_saren);
         assert_eq!((geom_saren.fw, geom_saren.fh), (14, 32));
 
-        // 1) Prove 0-pixel jump at p=0.0 across Normal, UpsideDown, Right (GPD Pocket 4), Left!
-        let pw = 160u32;
-        let ph = 256u32;
-        let phys_bmp_bytes = make_24bpp_bmp(24, 36, |x, y| {
-            ((x * 9 + 40) as u8, (y * 6 + 20) as u8, ((x + y) * 4 + 15) as u8)
+        // 1) Prove upright BGRT 0-pixel jump at p=0.0 across Normal, UpsideDown, Right, Left
+        //    for both logical-offset firmwares (like GPD Pocket 4 `saren`) and physical-offset firmwares!
+        let up_bmp_bytes = make_24bpp_bmp(36, 24, |x, y| {
+            ((x * 6 + 40) as u8, (y * 9 + 20) as u8, ((x + y) * 4 + 15) as u8)
         });
-        let phys_bmp = load_bmp_from_bytes(&phys_bmp_bytes).unwrap();
-        let phys_x = 58i32;
-        let phys_y = 104i32;
+        let up_bmp = load_bmp_from_bytes(&up_bmp_bytes).unwrap();
 
-        // Expected raw GOP physical framebuffer
-        let mut expected_gop = vec![0u8; (pw * ph * 4) as usize];
-        for by in 0..phys_bmp.height {
-            for bx in 0..phys_bmp.width {
-                let px = (phys_x as u32 + bx) as usize;
-                let py = (phys_y as u32 + by) as usize;
-                let c = phys_bmp.pixels[(by * phys_bmp.width + bx) as usize];
-                let off = (py * pw as usize + px) * 4;
-                expected_gop[off..off + 4].copy_from_slice(&pack_xrgb(c.0, c.1, c.2).to_ne_bytes());
-            }
-        }
-
-        for orient in [
-            PanelOrient::Normal,
-            PanelOrient::UpsideDown,
-            PanelOrient::Right,
-            PanelOrient::Left,
+        for (orient, pw, ph, bgrt_status) in [
+            (PanelOrient::Normal, 256u32, 160u32, 1i32),
+            (PanelOrient::UpsideDown, 256u32, 160u32, 5i32),
+            (PanelOrient::Right, 160u32, 256u32, 7i32),
+            (PanelOrient::Left, 160u32, 256u32, 3i32),
         ] {
             let (lw, lh) = if orient.is_rotated_90() {
                 (ph, pw)
             } else {
                 (pw, ph)
             };
-            let (log_bmp, lx, ly) =
-                unrotate_physical_bgrt_to_logical(&phys_bmp, phys_x, phys_y, pw, ph, orient);
+            let true_lx = (lw as i32 - up_bmp.width as i32) / 2; // 110 in 256
+            let true_ly = 49i32; // upper-half golden ratio in 160
+
+            // Expected physical framebuffer when firmware blits upright `up_bmp` at `(true_lx, true_ly)` rotated by `orient`
+            let mut expected_gop = vec![0u8; (pw * ph * 4) as usize];
+            for by in 0..up_bmp.height {
+                for bx in 0..up_bmp.width {
+                    let lx = (true_lx as u32 + bx) as usize;
+                    let ly = (true_ly as u32 + by) as usize;
+                    let (px, py) = match orient {
+                        PanelOrient::Normal | PanelOrient::Auto => (lx, ly),
+                        PanelOrient::UpsideDown => {
+                            (pw as usize - 1 - lx, ph as usize - 1 - ly)
+                        }
+                        PanelOrient::Right => (pw as usize - 1 - ly, lx),
+                        PanelOrient::Left => (ly, ph as usize - 1 - lx),
+                    };
+                    let c = up_bmp.pixels[(by * up_bmp.width + bx) as usize];
+                    let off = (py * pw as usize + px) * 4;
+                    expected_gop[off..off + 4]
+                        .copy_from_slice(&pack_xrgb(c.0, c.1, c.2).to_ne_bytes());
+                }
+            }
+
+            // Case A: Firmware reports logical upright offsets (like GPD Pocket 4)
+            let (lx_a, ly_a) = resolve_bgrt_logical_offsets(
+                up_bmp.width,
+                up_bmp.height,
+                Some(true_lx),
+                Some(true_ly),
+                pw,
+                ph,
+                orient,
+                bgrt_status,
+            );
+            assert_eq!((lx_a, ly_a), (true_lx, true_ly), "logical offset detection failed for {orient:?}");
+
+            // Case B: Firmware reports rotated physical framebuffer top-left offsets
+            let (phys_x, phys_y) = match orient {
+                PanelOrient::Normal | PanelOrient::Auto => (true_lx, true_ly),
+                PanelOrient::UpsideDown => (
+                    pw as i32 - true_lx - up_bmp.width as i32,
+                    ph as i32 - true_ly - up_bmp.height as i32,
+                ),
+                PanelOrient::Right => (pw as i32 - true_ly - up_bmp.height as i32, true_lx),
+                PanelOrient::Left => (true_ly, ph as i32 - true_lx - up_bmp.width as i32),
+            };
+            let (lx_b, ly_b) = resolve_bgrt_logical_offsets(
+                up_bmp.width,
+                up_bmp.height,
+                Some(phys_x),
+                Some(phys_y),
+                pw,
+                ph,
+                orient,
+                bgrt_status,
+            );
+            assert_eq!((lx_b, ly_b), (true_lx, true_ly), "physical offset detection failed for {orient:?}");
+
             let mut canvas = vec![0u32; (lw * lh) as usize];
             render_boot_frame(
                 &mut canvas,
@@ -626,9 +672,9 @@ mod tests {
                 lh,
                 &crate::common::RoomPalette::default(),
                 2.0,
-                Some(&log_bmp),
-                lx,
-                ly,
+                Some(&up_bmp),
+                lx_a,
+                ly_a,
                 &[],
                 0.0,
             );
@@ -684,7 +730,7 @@ mod tests {
         // 4) Offline CLI smoke test (--dump-ppm-dir)
         let ppm_dir = tmp.path().join("ppm_out");
         let bmp_file = tmp.path().join("logo.bmp");
-        fs::write(&bmp_file, &phys_bmp_bytes).unwrap();
+        fs::write(&bmp_file, &up_bmp_bytes).unwrap();
         let rc = run_cli(&[
             "bgrt-dissolve".to_string(),
             "--bmp".to_string(),
@@ -863,5 +909,395 @@ wlan0\t005CA8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0
         drop(app);
         stop_srv.store(true, Ordering::SeqCst);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn test_saren_gpd_pocket4_bgrt_upright_no_double_rotation() {
+        // Exact real hardware numbers from `sarendia-orphanage` (GPD Pocket 4):
+        // physical panel `1600x2560`, DRM `Right Side Up` -> `PanelOrient::Right`,
+        // `/sys/firmware/acpi/bgrt`: `status=7`, `xoffset=1054`, `yoffset=516`, `bmp=452x191` upright!
+        let pw = 1600u32;
+        let ph = 2560u32;
+        let lw = 2560u32;
+        let lh = 1600u32;
+        let orient = PanelOrient::Right;
+        let status = 7i32;
+        let sys_xoff = 1054i32;
+        let sys_yoff = 516i32;
+
+        let bmp_bytes = make_24bpp_bmp(452, 191, |x, y| {
+            (
+                ((x * 3 + 17) & 0xff).max(8) as u8,
+                ((y * 5 + 31) & 0xff).max(8) as u8,
+                (((x ^ y) + 63) & 0xff).max(8) as u8,
+            )
+        });
+        let bmp = load_bmp_from_bytes(&bmp_bytes).unwrap();
+        assert_eq!((bmp.width, bmp.height), (452, 191));
+
+        let (lx, ly) = resolve_bgrt_logical_offsets(
+            bmp.width,
+            bmp.height,
+            Some(sys_xoff),
+            Some(sys_yoff),
+            pw,
+            ph,
+            orient,
+            status,
+        );
+        assert_eq!(
+            (lx, ly),
+            (1054, 516),
+            "saren BGRT offsets are already logical upright (1054 + 452/2 = 1280 = lw/2)"
+        );
+
+        let mut canvas = vec![0u32; (lw * lh) as usize];
+        render_boot_frame(
+            &mut canvas,
+            lw,
+            lh,
+            &crate::common::RoomPalette::default(),
+            2.4,
+            Some(&bmp),
+            lx,
+            ly,
+            &[],
+            0.0,
+        );
+
+        // Verify upright 452x191 logo sits cleanly at (lx=1054, ly=516) on logical 2560x1600 canvas
+        let top_left = bmp.pixels[0];
+        let bot_right = bmp.pixels[(190 * 452 + 451) as usize];
+        assert_eq!(
+            canvas[516 * lw as usize + 1054],
+            pack_xrgb(top_left.0, top_left.1, top_left.2)
+        );
+        assert_eq!(
+            canvas[(516 + 190) * lw as usize + (1054 + 451)],
+            pack_xrgb(bot_right.0, bot_right.1, bot_right.2)
+        );
+        // Old bug placed rotated 191x452 at (516, 94) — verify that region is pure #000000!
+        assert_eq!(canvas[94 * lw as usize + 516], 0);
+
+        // Blit onto physical 1600x2560 DRM framebuffer and verify rotated center placement
+        let mut phys_fb = vec![0u8; (pw * ph * 4) as usize];
+        blit_to_drm_fb(&mut phys_fb, (pw * 4) as usize, pw, ph, &canvas, lw, lh, orient);
+
+        // Under PanelOrient::Right: px = (pw - 1) - ly, py = lx
+        for &(bx, by) in &[(0u32, 0u32), (226, 95), (451, 0), (0, 190), (451, 190)] {
+            let expected_c = bmp.pixels[(by * 452 + bx) as usize];
+            let px = (pw - 1 - (516 + by)) as usize;
+            let py = (1054 + bx) as usize;
+            let off = (py * pw as usize + px) * 4;
+            let got = u32::from_ne_bytes([
+                phys_fb[off],
+                phys_fb[off + 1],
+                phys_fb[off + 2],
+                phys_fb[off + 3],
+            ]);
+            assert_eq!(got, pack_xrgb(expected_c.0, expected_c.1, expected_c.2));
+        }
+    }
+
+    #[test]
+    fn test_pam_pts_env_xdg_runtime_dir_and_shell_banner() {
+        use std::collections::BTreeMap;
+
+        // 1) Pseudo-terminal `pts/0` must omit XDG_SEAT and XDG_VTNR so systemd-logind succeeds
+        let pts_vars = prepare_pam_env_vars(
+            "pts/0",
+            1,
+            Some("seat0"),
+            "kyaru",
+            "/home/kyaru",
+            "/run/current-system/sw/bin/nu",
+            "xterm-256color",
+        );
+        assert!(!pts_vars.iter().any(|kv| kv.starts_with("XDG_VTNR=")));
+        assert!(!pts_vars.iter().any(|kv| kv.starts_with("XDG_SEAT=")));
+        assert!(pts_vars.contains(&"XDG_SESSION_TYPE=tty".to_string()));
+        assert!(pts_vars.contains(&"XDG_SESSION_CLASS=user".to_string()));
+
+        // Real kernel VT `tty2` keeps XDG_SEAT and XDG_VTNR
+        let vt_vars = prepare_pam_env_vars(
+            "tty2",
+            2,
+            Some("seat0"),
+            "kyaru",
+            "/home/kyaru",
+            "/run/current-system/sw/bin/nu",
+            "xterm-256color",
+        );
+        assert!(vt_vars.contains(&"XDG_SEAT=seat0".to_string()));
+        assert!(vt_vars.contains(&"XDG_VTNR=2".to_string()));
+
+        // 2) Safety net populates XDG_RUNTIME_DIR & DBUS_SESSION_BUS_ADDRESS when /run/user/<uid> exists
+        let tmp = TempDir::new("pam_rt");
+        let fake_rt = tmp.path().join("run_user_1000");
+        fs::create_dir_all(&fake_rt).unwrap();
+        fs::write(fake_rt.join("bus"), b"").unwrap();
+
+        let mut raw_pam = BTreeMap::new();
+        raw_pam.insert("XDG_SESSION_CLASS".to_string(), "user".to_string());
+        raw_pam.insert("GREETD_SOCK".to_string(), "/run/greetd.sock".to_string());
+
+        let env = finalize_child_env(
+            raw_pam,
+            "kyaru",
+            "/home/kyaru",
+            "/run/current-system/sw/bin/nu",
+            "xterm-256color",
+            &fake_rt,
+        );
+        assert_eq!(
+            env.get("XDG_RUNTIME_DIR").map(|s| s.as_str()),
+            Some(fake_rt.to_str().unwrap())
+        );
+        assert_eq!(
+            env.get("DBUS_SESSION_BUS_ADDRESS").map(|s| s.as_str()),
+            Some(format!("unix:path={}/bus", fake_rt.display()).as_str())
+        );
+        assert!(!env.contains_key("XDG_SESSION_CLASS"));
+        assert!(!env.contains_key("GREETD_SOCK"));
+
+        // 3) Shell banner frame omits login prompt / fake block cursor
+        let theme_dir = tmp.path().join("theme");
+        write_dummy_theme_and_poses(&theme_dir);
+        let mut app = KmsconStageApp::new_with_bgrt_pid(
+            "tty1",
+            StageConfig {
+                host_name: Some("sarendia".to_string()),
+                user: Some("kyaru".to_string()),
+                ..Default::default()
+            },
+            theme_dir,
+            tmp.path().join("no_pwr"),
+            tmp.path().join("no.pid"),
+            -1,
+            -1,
+            false,
+        );
+        let banner = String::from_utf8(app.render_shell_banner_frame(Some(app.t0 + 1.0))).unwrap();
+        assert!(banner.contains("lucent"));
+        assert!(
+            !banner.contains("nushell"),
+            "Shell top banner must not draw login prompt row"
+        );
+    }
+
+    #[test]
+    fn test_top_right_hostname_power_strip_pure_sky_and_actions() {
+        use crate::stage::{InputEvent, KeyKind, PointerAction};
+
+        let tmp = TempDir::new("power_menu");
+        let theme_dir = tmp.path().join("machine-theme");
+        write_dummy_theme_and_poses(&theme_dir);
+        // Remove hostName from current.json so StageConfig host_name "sarendia" is used
+        let mut cur: Value =
+            serde_json::from_slice(&fs::read(theme_dir.join("current.json")).unwrap()).unwrap();
+        cur.as_object_mut().unwrap().remove("hostName");
+        fs::write(theme_dir.join("current.json"), serde_json::to_vec(&cur).unwrap()).unwrap();
+
+        let mut app = KmsconStageApp::new_with_bgrt_pid(
+            "tty1",
+            StageConfig {
+                host_name: Some("sarendia".to_string()),
+                user: Some("kyaru".to_string()),
+                ..Default::default()
+            },
+            theme_dir,
+            tmp.path().join("no_pwr"),
+            tmp.path().join("no.pid"),
+            -1,
+            -1,
+            false,
+        );
+        app.boot_finished = true;
+        let t = app.t0 + 5.0;
+
+        // 1) Closed by default: pure night sky, zero extra icons/dots/triangles or power labels
+        let closed_frame = String::from_utf8(app.render_frame(Some(t))).unwrap();
+        assert!(closed_frame.contains("sarendia"));
+        assert!(!closed_frame.contains("sleep"));
+        assert!(!closed_frame.contains("reboot"));
+        assert!(!closed_frame.contains("poweroff"));
+        assert!(!closed_frame.contains('▾') && !closed_frame.contains('·'));
+
+        // 2) Tapping hostname in top-right opens inline strip without summoning soft keyboard
+        let host_col = app.canvas.cols - 5;
+        app.handle_event(&InputEvent::Pointer {
+            action: PointerAction::Press,
+            button: 0,
+            col: host_col,
+            row: 0,
+        });
+        assert!(app.power_menu_open);
+        assert!(!app.touch_kbd_open);
+        let open_frame = String::from_utf8(app.render_frame(Some(t))).unwrap();
+        assert!(open_frame.contains("sleep"));
+        assert!(open_frame.contains("reboot"));
+        assert!(open_frame.contains("poweroff"));
+        assert!(!open_frame.contains("kbd=on"));
+
+        // 3) Clicking outside dismisses cleanly without summoning soft keyboard
+        app.handle_event(&InputEvent::Pointer {
+            action: PointerAction::Press,
+            button: 0,
+            col: 20,
+            row: 12,
+        });
+        assert!(!app.power_menu_open);
+        assert!(!app.touch_kbd_open);
+
+        // 4) F12 (`\x1b[24~`) opens strip, Right moves focus to `reboot`, Escape dismisses
+        let (f12_evs, _) = parse_ansi_input("\x1b[24~");
+        assert_eq!(f12_evs, vec![InputEvent::Key(KeyKind::F12)]);
+        for ev in &f12_evs {
+            app.handle_event(ev);
+        }
+        assert!(app.power_menu_open);
+        assert_eq!(app.power_menu_idx, 0);
+
+        app.handle_event(&InputEvent::Key(KeyKind::Right));
+        assert_eq!(app.power_menu_idx, 1);
+        app.handle_event(&InputEvent::Key(KeyKind::Escape));
+        assert!(!app.power_menu_open);
+
+        // 5) F12 + Enter executes `sleep` -> closes menu, enters Locked ("closed") posture
+        app.handle_event(&InputEvent::Key(KeyKind::F12));
+        app.handle_event(&InputEvent::Key(KeyKind::Enter));
+        assert!(!app.power_menu_open);
+        assert_eq!(app.last_power_action, Some(PowerAction::Sleep));
+        assert_eq!(app.mode, StageMode::Locked);
+        assert_eq!(app.pick_pose_and_offset(t).0, "closed");
+
+        // 6) Tapping hostname + F12 + Tab + Tab + Enter executes `poweroff` -> smooth closed eyes
+        app.handle_event(&InputEvent::Key(KeyKind::F12));
+        app.handle_event(&InputEvent::Key(KeyKind::Tab));
+        app.handle_event(&InputEvent::Key(KeyKind::Tab));
+        app.handle_event(&InputEvent::Key(KeyKind::Enter));
+        assert_eq!(app.last_power_action, Some(PowerAction::PowerOff));
+        assert_eq!(app.mode, StageMode::PoweringDown);
+        assert_eq!(app.pick_pose_and_offset(t).0, "closed");
+    }
+
+    #[test]
+    fn test_interactive_shutdown_slow_jobs_touch_mapping_and_angry_kill() {
+        let tmp = TempDir::new("shutdown_interactive");
+        let theme_dir = tmp.path().join("machine-theme");
+        write_dummy_theme_and_poses(&theme_dir);
+
+        // 1) Unit filter & systemd .mount unescaping
+        assert!(is_ignored_shutdown_unit("kmscon-shutdown.service"));
+        assert!(is_ignored_shutdown_unit("shutdown.target"));
+        assert!(is_ignored_shutdown_unit("systemd-udevd.service"));
+        assert!(!is_ignored_shutdown_unit("podman.service"));
+        assert!(!is_ignored_shutdown_unit("mnt-my\\x2dnas.mount"));
+        assert_eq!(
+            unescape_systemd_mount_unit("mnt-my\\x2dnas.mount").as_deref(),
+            Some("/mnt/my-nas")
+        );
+        assert!(is_protected_mount_path("/"));
+        assert!(is_protected_mount_path("/nix/store"));
+        assert!(!is_protected_mount_path("/mnt/my-nas"));
+
+        // 2) Touch orientation mapping matches blit_to_drm_fb on GPD Pocket 4 (`Right`: 1600x2560 -> 2560x1600)
+        // On Right: physical px = (pw - 1) - ly, py = lx -> u = px/(pw-1), v = py/(ph-1)
+        let (lx_t, ly_t) = map_touch_to_logical(0.25, 0.50, 2560, 1600, PanelOrient::Right);
+        assert!((lx_t - 0.50 * 2559.0).abs() < 1.0);
+        assert!((ly_t - 0.75 * 1599.0).abs() < 1.0);
+
+        // 3) Render CalmSleep (<2s) -> JitoStuck (>=2s) -> AngryKill (💢) -> ExhaleRelief
+        let theme = crate::common::load_theme(&theme_dir);
+        let room = theme.room_for_vt(1);
+        let poses = crate::common::load_poses(&theme_dir.join("stage-poses.json"));
+        let hints = parse_kmscon_conf(&theme_dir.join("kmscon/tty1/kmscon.conf"));
+        let lw = 1280u32;
+        let lh = 800u32;
+        let geom = compute_kmscon_geom(lw, lh, hints);
+
+        let mut calm_cv = vec![0u32; (lw * lh) as usize];
+        let hb_calm = render_shutdown_wait_frame(
+            &mut calm_cv,
+            lw,
+            lh,
+            &geom,
+            &room,
+            theme.warn_amber,
+            theme.err_coral,
+            geom.dot_radius,
+            poses.as_ref(),
+            &ShutdownWaitVisual::CalmSleep,
+            0.8,
+        );
+        assert!(hb_calm.is_none());
+
+        let mut jito_cv = vec![0u32; (lw * lh) as usize];
+        let hb_jito = render_shutdown_wait_frame(
+            &mut jito_cv,
+            lw,
+            lh,
+            &geom,
+            &room,
+            theme.warn_amber,
+            theme.err_coral,
+            geom.dot_radius,
+            poses.as_ref(),
+            &ShutdownWaitVisual::JitoStuck {
+                unit_name: "podman.service",
+                elapsed_sec: 4.3,
+            },
+            2.5,
+        );
+        let (hx0, hy0, hx1, hy1) = hb_jito.expect("JitoStuck must return interactive touch hitbox");
+        assert!(hx1 > hx0 + 100 && hy1 > hy0 + 20);
+        assert_ne!(calm_cv, jito_cv, "JitoStuck must switch pose and draw amber status line");
+
+        let mut angry_cv = vec![0u32; (lw * lh) as usize];
+        let _ = render_shutdown_wait_frame(
+            &mut angry_cv,
+            lw,
+            lh,
+            &geom,
+            &room,
+            theme.warn_amber,
+            theme.err_coral,
+            geom.dot_radius,
+            poses.as_ref(),
+            &ShutdownWaitVisual::AngryKill {
+                unit_name: "podman.service",
+            },
+            12.1,
+        );
+        // Verify coral `💢` mark lit pixels near right temple `(pad_x + 68*fw, pad_y + 6*fh)`
+        let temple_x = (geom.pad_x + 68 * geom.fw) as usize;
+        let temple_y = (geom.pad_y + 6 * geom.fh) as usize;
+        let bg_px = pack_xrgb(room.bg.0, room.bg.1, room.bg.2);
+        let mut coral_hits = 0usize;
+        for y in temple_y.saturating_sub(28)..=(temple_y + 28).min(lh as usize - 1) {
+            for x in temple_x.saturating_sub(28)..=(temple_x + 28).min(lw as usize - 1) {
+                let px = angry_cv[y * lw as usize + x];
+                if px != bg_px && ((px >> 16) & 0xff) >= 200 {
+                    coral_hits += 1;
+                }
+            }
+        }
+        assert!(coral_hits > 10, "Expected coral anger mark near right temple, got {coral_hits} px");
+
+        let mut exhale_cv = vec![0u32; (lw * lh) as usize];
+        let _ = render_shutdown_wait_frame(
+            &mut exhale_cv,
+            lw,
+            lh,
+            &geom,
+            &room,
+            theme.warn_amber,
+            theme.err_coral,
+            geom.dot_radius,
+            poses.as_ref(),
+            &ShutdownWaitVisual::ExhaleRelief,
+            12.6,
+        );
+        assert_ne!(exhale_cv, angry_cv);
     }
 }
