@@ -52,11 +52,14 @@ kmscon.overrideAttrs (old: {
     ./asciinema-input.patch
     ./test-fixture.patch
     ./osc11-bg.patch
+    ./touch-kbd.patch
   ];
 
   postPatch = (old.postPatch or "") + ''
     cp ${./ime.h} src/ime.h
     cp ${./ime.c} src/ime.c
+    cp ${./touch_kbd.h} src/touch_kbd.h
+    cp ${./touch_kbd.c} src/touch_kbd.c
   '';
 
   preCheck = (old.preCheck or "") + ''

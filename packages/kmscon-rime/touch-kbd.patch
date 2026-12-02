@@ -1,0 +1,1030 @@
+diff --git a/src/input/input.c b/src/input/input.c
+index 3487eb2..0699c49 100644
+--- a/src/input/input.c
++++ b/src/input/input.c
+@@ -801,6 +801,21 @@ void input_set_pointer_rotation(struct input *input, unsigned int orientation)
+ 	input->pointer_orientation = orientation;
+ }
+ 
++SHL_EXPORT
++void input_set_vt_switch_locked(struct input *input, bool locked)
++{
++	if (!input)
++		return;
++
++	input->vt_switch_locked = locked;
++}
++
++SHL_EXPORT
++bool input_is_vt_switch_locked(const struct input *input)
++{
++	return input && input->vt_switch_locked;
++}
++
+ SHL_EXPORT
+ void input_set_leds(struct input *input, unsigned int scroll_lock, unsigned int num_lock,
+ 		    unsigned int caps_lock)
+diff --git a/src/input/input.h b/src/input/input.h
+index cb8f6e3..5489c2b 100644
+--- a/src/input/input.h
++++ b/src/input/input.h
+@@ -79,6 +79,7 @@ struct input_pointer_event {
+ 	uint8_t button;
+ 	bool pressed;
+ 	bool double_click;
++	bool touch;
+ };
+ 
+ #define INPUT_HAS_MODS(_ev, _mods) (((_ev)->mods & (_mods)) == (_mods))
+@@ -119,6 +120,8 @@ void input_wake_up(struct input *input);
+ bool input_is_awake(struct input *input);
+ void input_set_pointer_max(struct input *input, unsigned int max_x, unsigned int max_y);
+ void input_set_pointer_rotation(struct input *input, unsigned int orientation);
++void input_set_vt_switch_locked(struct input *input, bool locked);
++bool input_is_vt_switch_locked(const struct input *input);
+ 
+ void input_set_leds(struct input *input, unsigned int scroll_lock, unsigned int num_lock,
+ 		    unsigned int caps_lock);
+diff --git a/src/input/input_internal.h b/src/input/input_internal.h
+index ecbfbfe..ff9a051 100644
+--- a/src/input/input_internal.h
++++ b/src/input/input_internal.h
+@@ -144,6 +144,7 @@ struct input {
+ 	int32_t pointer_max_x;
+ 	int32_t pointer_max_y;
+ 	unsigned int pointer_orientation;
++	bool vt_switch_locked;
+ 	struct ev_timer *hide_pointer;
+ 
+ 	struct dlist devices;
+diff --git a/src/input/input_pointer.c b/src/input/input_pointer.c
+index 6440874..85c16e7 100644
+--- a/src/input/input_pointer.c
++++ b/src/input/input_pointer.c
+@@ -17,6 +17,8 @@ static void pointer_update_inactivity_timer(struct input_dev *dev)
+ 	ev_timer_update(dev->input->hide_pointer, &spec);
+ }
+ 
++static void touchscreen_update_coords(struct input_dev *dev);
++
+ static void pointer_dev_send_move(struct input_dev *dev)
+ {
+ 	struct input_pointer_event pev = {0};
+@@ -24,6 +26,7 @@ static void pointer_dev_send_move(struct input_dev *dev)
+ 	pev.event = POINTER_MOVED;
+ 	pev.pointer_x = dev->pointer.x;
+ 	pev.pointer_y = dev->pointer.y;
++	pev.touch = (dev->pointer.kind == POINTER_TOUCHSCREEN);
+ 
+ 	/* Include button state if a button is pressed during motion (drag) */
+ 	if (dev->pointer.pressed_button != BUTTON_NONE) {
+@@ -52,10 +55,19 @@ static void pointer_dev_send_button(struct input_dev *dev, uint8_t button, bool
+ {
+ 	struct input_pointer_event pev = {0};
+ 
++	if (dev->pointer.kind == POINTER_TOUCHSCREEN && dev->pointer.touch_moved) {
++		dev->pointer.touch_moved = false;
++		touchscreen_update_coords(dev);
++		pointer_dev_send_move(dev);
++	}
++
+ 	pev.event = POINTER_BUTTON;
++	pev.pointer_x = dev->pointer.x;
++	pev.pointer_y = dev->pointer.y;
+ 	pev.button = button;
+ 	pev.pressed = pressed;
+ 	pev.double_click = dbl_click;
++	pev.touch = (dev->pointer.kind == POINTER_TOUCHSCREEN);
+ 
+ 	shl_hook_call(dev->input->pointer_hook, dev->input, &pev);
+ }
+@@ -123,6 +135,9 @@ void pointer_dev_sync(struct input_dev *dev)
+ 	}
+ 
+ 	pev.event = POINTER_SYNC;
++	pev.pointer_x = dev->pointer.x;
++	pev.pointer_y = dev->pointer.y;
++	pev.touch = (dev->pointer.kind == POINTER_TOUCHSCREEN);
+ 
+ 	shl_hook_call(dev->input->pointer_hook, dev->input, &pev);
+ 	pointer_update_inactivity_timer(dev);
+diff --git a/src/meson.build b/src/meson.build
+index b88aad3..e628c23 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -53,6 +53,7 @@ kmscon_srcs = [
+     'config.c',
+     'main.c',
+     'terminal.c',
++    'touch_kbd.c',
+ ]
+ kmscon_dep = [
+     xkbcommon_deps,
+diff --git a/src/render/bbulk.c b/src/render/bbulk.c
+index 0f955b6..2b3f119 100644
+--- a/src/render/bbulk.c
++++ b/src/render/bbulk.c
+@@ -83,6 +83,7 @@ struct bbulk {
+ 	unsigned int damage_rect_len;
+ 	uint8_t redraw;
+ 	bool full_damage;
++	bool had_pixel_overlay;
+ };
+ 
+ static int bbulk_init(struct kmscon_text *txt)
+@@ -674,12 +675,14 @@ static int bbulk_prepare(struct kmscon_text *txt, struct tsm_screen_attr *attr)
+ 	 * if default colors have changed, or we switch from a dirty screen,
+ 	 * redraw completely the next 2 frames.
+ 	 */
+-	if (memcmp(&bb->attr, attr, sizeof(*attr)) || display_need_redraw(txt->disp))
++	if (memcmp(&bb->attr, attr, sizeof(*attr)) || display_need_redraw(txt->disp) ||
++	    (bb->had_pixel_overlay && !txt->pixel_overlay))
+ 		bb->redraw = 2;
+ 
++	bb->had_pixel_overlay = txt->pixel_overlay;
+ 	bb->attr = *attr;
+ 
+-	bb->full_damage = bb->redraw != 0;
++	bb->full_damage = bb->redraw != 0 || txt->pixel_overlay;
+ 	if (bb->redraw) {
+ 		display_clear(txt->disp, attr->br, attr->bg, attr->bb);
+ 		for (i = 0; i < bb->cell_count; i++)
+diff --git a/src/render/text.h b/src/render/text.h
+index 46c2acc..dc44b45 100644
+--- a/src/render/text.h
++++ b/src/render/text.h
+@@ -68,6 +68,7 @@ struct kmscon_text {
+ 	bool rendering;
+ 	enum Orientation orientation;
+ 	bool blinking;
++	bool pixel_overlay;
+ 
+ 	struct tsm_screen_cell *overlay_buf;
+ 	size_t overlay_cap;
+diff --git a/src/terminal.c b/src/terminal.c
+index 7b0b417..e0209da 100644
+--- a/src/terminal.c
++++ b/src/terminal.c
+@@ -36,6 +36,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <xkbcommon/xkbcommon-keysyms.h>
+ #include "asciinema.h"
+ #include "conf.h"
+ #include "config.h"
+@@ -51,6 +52,7 @@
+ #include "shl/log.h"
+ #include "shl/misc.h"
+ #include "terminal.h"
++#include "touch_kbd.h"
+ #include "video/video.h"
+ 
+ #define LOG_SUBSYSTEM "terminal"
+@@ -116,6 +118,7 @@ struct kmscon_terminal {
+ 
+ 	struct kmscon_asciinema *asciinema;
+ 	struct kmscon_ime *ime;
++	struct kmscon_touch_kbd *touch_kbd;
+ 	bool has_osc_bg;
+ 	uint8_t osc_bg[3];
+ };
+@@ -349,12 +352,15 @@ static void do_redraw_screen(struct screen *scr)
+ 		attr.bg = scr->term->osc_bg[1];
+ 		attr.bb = scr->term->osc_bg[2];
+ 	}
++	scr->txt->pixel_overlay = kmscon_touch_kbd_is_visible(scr->term->touch_kbd);
+ 	kmscon_ime_build_overlay(scr->term->ime,
+ 				 scr->txt->font ? scr->txt->font : scr->term->font,
+ 				 &attr, &overlay);
+ 	kmscon_text_prepare(scr->txt, &attr, scr->term->blinking);
+ 	kmscon_text_draw(scr->txt, scr->term->console, scr->term->cursor_blinking, &overlay);
+ 	draw_pointer(scr);
++	if (scr->txt->pixel_overlay)
++		kmscon_touch_kbd_blit(scr->term->touch_kbd, scr->disp, scr->txt, &attr);
+ 	kmscon_text_render(scr->txt);
+ 
+ 	ret = display_swap(scr->disp);
+@@ -572,8 +578,36 @@ static void osc_event(struct tsm_vte *vte, const char *osc_string, size_t osc_le
+ 		tsm_screen_set_def_attr(term->console, &attr);
+ 	} else if (strcmp(osc_string, "111") == 0) {
+ 		term->has_osc_bg = false;
++		input_set_vt_switch_locked(term->input, false);
+ 		tsm_vte_get_def_attr(term->vte, &attr);
+ 		tsm_screen_set_def_attr(term->console, &attr);
++	} else if (strncmp(osc_string, "777;", 4) == 0) {
++		const char *cmd = osc_string + 4;
++		uint8_t c_left[3], c_mid[3], c_right[3];
++
++		if (strcmp(cmd, "vtlock=1") == 0) {
++			input_set_vt_switch_locked(term->input, true);
++		} else if (strcmp(cmd, "vtlock=0") == 0) {
++			input_set_vt_switch_locked(term->input, false);
++		} else if (strcmp(cmd, "kbd=on") == 0) {
++			kmscon_touch_kbd_set_visible(term->touch_kbd, true);
++			redraw_all(term);
++		} else if (strcmp(cmd, "kbd=off") == 0) {
++			kmscon_touch_kbd_set_visible(term->touch_kbd, false);
++			redraw_all(term);
++		} else if (strcmp(cmd, "kbd=toggle") == 0) {
++			kmscon_touch_kbd_toggle(term->touch_kbd);
++			redraw_all(term);
++		} else if (strncmp(cmd, "chord=#", 7) == 0 && strlen(cmd) == 29 &&
++			   cmd[13] == ',' && cmd[14] == '#' &&
++			   cmd[21] == ',' && cmd[22] == '#' &&
++			   parse_osc_hex_rgb(cmd + 7, c_left) &&
++			   parse_osc_hex_rgb(cmd + 15, c_mid) &&
++			   parse_osc_hex_rgb(cmd + 23, c_right)) {
++			kmscon_touch_kbd_set_chord(term->touch_kbd, c_left, c_mid, c_right);
++			if (kmscon_touch_kbd_is_visible(term->touch_kbd))
++				redraw_all(term);
++		}
+ 	}
+ }
+ 
+@@ -1047,6 +1081,10 @@ static void input_event(struct input *input, struct input_key_event *ev, void *d
+ 
+ 	// reset mouse selection on keypress
+ 	tsm_screen_selection_reset(term->console);
++	if (kmscon_touch_kbd_is_visible(term->touch_kbd)) {
++		kmscon_touch_kbd_set_visible(term->touch_kbd, false);
++		redraw_all(term);
++	}
+ 	term->cursor_blinking = false;
+ 	ev_timer_update(term->blink_cursor, &blink_interval);
+ 
+@@ -1282,14 +1320,27 @@ static void pointer_event(struct input *input, struct input_pointer_event *ev, v
+ 	if (!term->opened || !term->awake || !kmscon_session_get_foreground(term->session))
+ 		return;
+ 
++	if (ev->touch) {
++		term->pointer.visible = false;
++		hw_cursor_hide(term);
++
++		unsigned int lw = term_min_width(term);
++		unsigned int lh = term_min_height(term);
++		if (lw < UINT_MAX && lh < UINT_MAX &&
++		    kmscon_touch_kbd_pointer_event(term->touch_kbd, ev, lw, lh))
++			return;
++	}
++
+ 	if (ev->event == POINTER_MOVED) {
+ 		term->pointer.x = ev->pointer_x;
+ 		term->pointer.y = ev->pointer_y;
+ 
+ 		coord_to_cell(term, &term->pointer.x, &term->pointer.y, &term->pointer.posx,
+ 			      &term->pointer.posy);
+-		term->pointer.visible = true;
+-		hw_cursor_show(term, term->pointer.x, term->pointer.y);
++		if (!ev->touch) {
++			term->pointer.visible = true;
++			hw_cursor_show(term, term->pointer.x, term->pointer.y);
++		}
+ 	}
+ 
+ 	if (tsm_vte_get_mouse_mode(term->vte) != TSM_MOUSE_TRACK_DISABLE &&
+@@ -1406,6 +1457,8 @@ static int terminal_open(struct kmscon_terminal *term)
+ 
+ static void terminal_close(struct kmscon_terminal *term)
+ {
++	input_set_vt_switch_locked(term->input, false);
++	kmscon_touch_kbd_reset(term->touch_kbd);
+ 	kmscon_asciinema_pause(term->asciinema);
+ 	kmscon_pty_close(term->pty);
+ 	term->opened = false;
+@@ -1461,6 +1514,7 @@ void terminal_destroy(struct kmscon_terminal *term)
+ 	rm_all_screens(term);
+ 	ev_eloop_rm_timer(term->blink_timer);
+ 	ev_eloop_rm_timer(term->blink_cursor);
++	kmscon_touch_kbd_free(term->touch_kbd);
+ 	kmscon_ime_free(term->ime);
+ 	kmscon_asciinema_free(term->asciinema);
+ 	input_unregister_pointer_cb(term->input, pointer_event, term);
+@@ -1532,6 +1586,81 @@ static void ime_redraw_event(void *data)
+ 	redraw_all(term);
+ }
+ 
++static void touch_kbd_key_event(enum kmscon_touch_key_kind kind, uint32_t ch, void *data)
++{
++	struct kmscon_terminal *term = data;
++	uint32_t ms = tsm_screen_get_cursor_blinking_rate_ms(term->console);
++	struct itimerspec blink_interval = {
++		.it_interval = {ms / 1000, (ms % 1000) * 1000000L},
++		.it_value = {BLINK_CURSOR_TYPING, 0},
++	};
++	bool pw;
++
++	if (!term->opened)
++		return;
++
++	tsm_screen_selection_reset(term->console);
++	kmscon_asciinema_stop(term->asciinema);
++	term->cursor_blinking = false;
++	if (term->blink_cursor)
++		ev_timer_update(term->blink_cursor, &blink_interval);
++
++	pw = kmscon_pty_is_password_prompt(term->pty);
++
++	switch (kind) {
++	case KMSCON_TOUCH_KEY_CHAR: {
++		uint32_t sym = ch;
++		uint32_t cp = ch;
++		struct input_key_event kev = {
++			.ascii = ch,
++			.mods = (ch >= 'A' && ch <= 'Z') ? INPUT_SHIFT_MASK : 0,
++			.num_syms = 1,
++			.keysyms = &sym,
++			.codepoints = &cp,
++		};
++		if (!pw && kmscon_ime_handle_key(term->ime, &kev, false))
++			return;
++		char out = (char)ch;
++		kmscon_pty_write(term->pty, &out, 1);
++		tsm_screen_sb_reset(term->console);
++		break;
++	}
++	case KMSCON_TOUCH_KEY_BACKSPACE: {
++		uint32_t sym = XKB_KEY_BackSpace;
++		uint32_t cp = INPUT_INVALID;
++		struct input_key_event kev = {
++			.num_syms = 1,
++			.keysyms = &sym,
++			.codepoints = &cp,
++		};
++		if (!pw && kmscon_ime_handle_key(term->ime, &kev, false))
++			return;
++		const char *bs = term->conf->backspace_delete ? "\x7f" : "\x08";
++		kmscon_pty_write(term->pty, bs, 1);
++		tsm_screen_sb_reset(term->console);
++		break;
++	}
++	case KMSCON_TOUCH_KEY_TAB:
++		kmscon_pty_write(term->pty, "\t", 1);
++		tsm_screen_sb_reset(term->console);
++		break;
++	case KMSCON_TOUCH_KEY_ENTER: {
++		uint32_t sym = XKB_KEY_Return;
++		uint32_t cp = INPUT_INVALID;
++		struct input_key_event kev = {
++			.num_syms = 1,
++			.keysyms = &sym,
++			.codepoints = &cp,
++		};
++		if (!pw && kmscon_ime_handle_key(term->ime, &kev, false))
++			return;
++		kmscon_pty_write(term->pty, "\r", 1);
++		tsm_screen_sb_reset(term->console);
++		break;
++	}
++	}
++}
++
+ struct kmscon_terminal *terminal_new(struct kmscon_session *session, unsigned int vtnr,
+ 				     struct conf_ctx *conf_ctx, struct ev_eloop *eloop,
+ 				     struct input *input, const char *seat_name)
+@@ -1635,6 +1764,10 @@ struct kmscon_terminal *terminal_new(struct kmscon_session *session, unsigned in
+ 		if (ret)
+ 			log_warning("cannot initialize librime IME: %d", ret);
+ 	}
++	ret = kmscon_touch_kbd_new(&term->touch_kbd, term->conf, touch_kbd_key_event,
++				   ime_redraw_event, term);
++	if (ret)
++		log_warning("cannot initialize touch keyboard: %d", ret);
+ 
+ 	ev_eloop_ref(term->eloop);
+ 	input_ref(term->input);
+diff --git a/src/uterm/vt_libseat.c b/src/uterm/vt_libseat.c
+index 0996a90..8fb933e 100644
+--- a/src/uterm/vt_libseat.c
++++ b/src/uterm/vt_libseat.c
+@@ -486,7 +486,7 @@ static void vt_libseat_input(struct input *input, struct input_key_event *ev, vo
+ 			return;
+ 	}
+ 
+-	if (!id || id == vt->tty_num || vt->wait_active)
++	if (!id || id == vt->tty_num || vt->wait_active || input_is_vt_switch_locked(input))
+ 		return;
+ 
+ 	log_debug("switching to VT %d via libseat", id);
+diff --git a/src/uterm/vt_real.c b/src/uterm/vt_real.c
+index 1bc65cd..2a0ea95 100644
+--- a/src/uterm/vt_real.c
++++ b/src/uterm/vt_real.c
+@@ -511,7 +511,7 @@ static void real_input(struct input *input, struct input_key_event *ev, void *da
+ 			return;
+ 	}
+ 
+-	if (!id || id == vt->real_num)
++	if (!id || id == vt->real_num || input_is_vt_switch_locked(input))
+ 		return;
+ 
+ 	log_debug("deactivating VT %d to %d due to user input", vt->real_num, id);
+diff --git a/src/video/drm2d_internal.h b/src/video/drm2d_internal.h
+index 43fdb9f..9e8fbe2 100644
+--- a/src/video/drm2d_internal.h
++++ b/src/video/drm2d_internal.h
+@@ -50,6 +50,9 @@ struct drm2d_display {
+ };
+ 
+ int drm2d_display_blend(struct display *disp, const struct video_blend_req *req);
++int drm2d_display_blit_xrgb(struct display *disp, const uint32_t *pixels, unsigned int lx,
++			    unsigned int ly, unsigned int width, unsigned int height,
++			    unsigned int orientation);
+ int drm2d_display_clear(struct display *disp, uint8_t r, uint8_t g, uint8_t b);
+ 
+ #endif /* DRM2D_INTERNAL_H */
+diff --git a/src/video/drm2d_render.c b/src/video/drm2d_render.c
+index 4a0e35e..34fc62e 100644
+--- a/src/video/drm2d_render.c
++++ b/src/video/drm2d_render.c
+@@ -27,10 +27,12 @@
+  * DRM2D Video backend rendering functions
+  */
+ 
++#include <errno.h>
+ #include <fcntl.h>
+ #include <inttypes.h>
+ #include <shl/misc.h>
+ #include <stdbool.h>
++#include <string.h>
+ #include <sys/mman.h>
+ #include <unistd.h>
+ #include <xf86drm.h>
+@@ -137,3 +139,80 @@ int drm2d_display_clear(struct display *disp, uint8_t r, uint8_t g, uint8_t b)
+ 
+ 	return 0;
+ }
++
++int drm2d_display_blit_xrgb(struct display *disp, const uint32_t *pixels, unsigned int lx,
++			    unsigned int ly, unsigned int width, unsigned int height,
++			    unsigned int orientation)
++{
++	struct drm2d_display *d2d = disp->data;
++	struct drm2d_rb *rb;
++	unsigned int sw, sh, lw, lh, w, h, src_w;
++
++	if (!pixels || !width || !height)
++		return -EINVAL;
++
++	rb = &d2d->rb[d2d->current_rb ^ 1];
++	sw = disp->width;
++	sh = disp->height;
++	if (!sw || !sh || !rb->map)
++		return -EINVAL;
++
++	if (orientation == 1 || orientation == 3) {
++		lw = sh;
++		lh = sw;
++	} else {
++		lw = sw;
++		lh = sh;
++	}
++
++	if (lx >= lw || ly >= lh)
++		return -EINVAL;
++
++	src_w = width;
++	w = (lx + width > lw || lx + width < lx) ? (lw - lx) : width;
++	h = (ly + height > lh || ly + height < ly) ? (lh - ly) : height;
++
++	switch (orientation) {
++	default:
++	case 0: /* OR_NORMAL */
++		for (unsigned int sy = 0; sy < h; ++sy) {
++			uint32_t *dst = (uint32_t *)((uint8_t *)rb->map +
++						     (size_t)(ly + sy) * rb->stride) + lx;
++			memcpy(dst, &pixels[(size_t)sy * src_w], (size_t)w * sizeof(uint32_t));
++		}
++		break;
++	case 1: { /* OR_RIGHT: px = sw - 1 - (ly + sy), py = lx + sx */
++		unsigned int px0 = sw - (ly + h);
++		for (unsigned int sx = 0; sx < w; ++sx) {
++			uint32_t *dst = (uint32_t *)((uint8_t *)rb->map +
++						     (size_t)(lx + sx) * rb->stride) + px0;
++			for (unsigned int i = 0; i < h; ++i)
++				dst[i] = pixels[(size_t)(h - 1 - i) * src_w + sx];
++		}
++		break;
++	}
++	case 2: { /* OR_UPSIDE_DOWN: px = sw - 1 - (lx + sx), py = sh - 1 - (ly + sy) */
++		unsigned int px0 = sw - (lx + w);
++		for (unsigned int sy = 0; sy < h; ++sy) {
++			uint32_t *dst = (uint32_t *)((uint8_t *)rb->map +
++						     (size_t)(sh - 1 - (ly + sy)) * rb->stride) +
++					px0;
++			const uint32_t *src = &pixels[(size_t)sy * src_w];
++			for (unsigned int i = 0; i < w; ++i)
++				dst[i] = src[w - 1 - i];
++		}
++		break;
++	}
++	case 3: /* OR_LEFT: px = ly + sy, py = sh - 1 - (lx + sx) */
++		for (unsigned int sx = 0; sx < w; ++sx) {
++			uint32_t *dst = (uint32_t *)((uint8_t *)rb->map +
++						     (size_t)(sh - 1 - (lx + sx)) * rb->stride) +
++					ly;
++			for (unsigned int sy = 0; sy < h; ++sy)
++				dst[sy] = pixels[(size_t)sy * src_w + sx];
++		}
++		break;
++	}
++
++	return 0;
++}
+diff --git a/src/video/drm2d_video.c b/src/video/drm2d_video.c
+index c02a56b..a1560aa 100644
+--- a/src/video/drm2d_video.c
++++ b/src/video/drm2d_video.c
+@@ -231,6 +231,7 @@ static const struct display_ops drm2d_display_ops = {
+ 	.swap = drm2d_display_swap,
+ 	.is_swapping = drm_is_swapping,
+ 	.blend = drm2d_display_blend,
++	.blit_xrgb = drm2d_display_blit_xrgb,
+ 	.clear = drm2d_display_clear,
+ 	.set_damage = drm_display_set_damage,
+ 	.has_damage = drm_display_has_damage,
+diff --git a/src/video/video.c b/src/video/video.c
+index bceb660..c724bca 100644
+--- a/src/video/video.c
++++ b/src/video/video.c
+@@ -331,6 +331,19 @@ int display_blend(struct display *disp, const struct video_blend_req *req)
+ 	return -EOPNOTSUPP;
+ }
+ 
++SHL_EXPORT
++int display_blit_xrgb(struct display *disp, const uint32_t *pixels, unsigned int lx,
++		      unsigned int ly, unsigned int width, unsigned int height,
++		      unsigned int orientation)
++{
++	if (!disp || !pixels || !display_is_online(disp) || !video_is_awake(disp->video))
++		return -EINVAL;
++
++	if (disp->ops->blit_xrgb)
++		return disp->ops->blit_xrgb(disp, pixels, lx, ly, width, height, orientation);
++	return -EOPNOTSUPP;
++}
++
+ SHL_EXPORT
+ void display_set_need_redraw(struct display *disp)
+ {
+diff --git a/src/video/video.h b/src/video/video.h
+index 3ef7b03..212dcfb 100644
+--- a/src/video/video.h
++++ b/src/video/video.h
+@@ -165,6 +165,9 @@ int display_hide_cursor(struct display *disp);
+ void display_set_cursor_offset(struct display *disp, int32_t x, int32_t y);
+ 
+ int display_blend(struct display *disp, const struct video_blend_req *req);
++int display_blit_xrgb(struct display *disp, const uint32_t *pixels, unsigned int lx,
++		      unsigned int ly, unsigned int width, unsigned int height,
++		      unsigned int orientation);
+ void display_set_damage(struct display *disp, size_t n_rect, struct video_rect *damages);
+ bool display_has_damage(struct display *disp);
+ 
+diff --git a/src/video/video_internal.h b/src/video/video_internal.h
+index e01d459..a1f4552 100644
+--- a/src/video/video_internal.h
++++ b/src/video/video_internal.h
+@@ -47,6 +47,9 @@ struct display_ops {
+ 	int (*swap)(struct display *disp);
+ 	bool (*is_swapping)(struct display *disp);
+ 	int (*blend)(struct display *disp, const struct video_blend_req *req);
++	int (*blit_xrgb)(struct display *disp, const uint32_t *pixels, unsigned int lx,
++			 unsigned int ly, unsigned int width, unsigned int height,
++			 unsigned int orientation);
+ 	int (*clear)(struct display *disp, uint8_t r, uint8_t g, uint8_t b);
+ 	void (*set_damage)(struct display *disp, size_t n_rect, struct video_rect *damages);
+ 	bool (*has_damage)(struct display *disp);
+diff --git a/tests/meson.build b/tests/meson.build
+index 5b5b264..fcf6ecf 100644
+--- a/tests/meson.build
++++ b/tests/meson.build
+@@ -118,3 +118,28 @@ test_geometry = executable(
+     link_args: ['-Wl,--wrap=display_get_width', '-Wl,--wrap=display_get_height'],
+ )
+ test('test_geometry', test_geometry)
++
++touch_kbd_test_srcs = [
++    'test_touch_kbd.c',
++    '../src/touch_kbd.c',
++]
++touch_kbd_test_deps = [
++    font_deps,
++    render_deps,
++    input_deps,
++    video_deps,
++    libtsm_deps,
++    shl_deps,
++    eloop_deps,
++]
++if enable_font_freetype
++    touch_kbd_test_srcs += ['../src/font/font_freetype.c']
++    touch_kbd_test_deps += [freetype_deps, fontconfig_deps, threads_deps]
++endif
++test_touch_kbd = executable(
++    'test_touch_kbd',
++    touch_kbd_test_srcs,
++    include_directories: [src_inc, misc_inc],
++    dependencies: touch_kbd_test_deps + [misc_deps],
++)
++test('test_touch_kbd', test_touch_kbd)
+diff --git a/tests/test_bbulk.c b/tests/test_bbulk.c
+index 0996ca7..7888651 100644
+--- a/tests/test_bbulk.c
++++ b/tests/test_bbulk.c
+@@ -113,6 +113,19 @@ int display_blend(struct display *disp, const struct video_blend_req *req)
+ 	(void)req;
+ 	return 0;
+ }
++int display_blit_xrgb(struct display *disp, const uint32_t *pixels, unsigned int lx,
++		      unsigned int ly, unsigned int width, unsigned int height,
++		      unsigned int orientation)
++{
++	(void)disp;
++	(void)pixels;
++	(void)lx;
++	(void)ly;
++	(void)width;
++	(void)height;
++	(void)orientation;
++	return 0;
++}
+ void display_set_damage(struct display *disp, size_t n_rect, struct video_rect *damages)
+ {
+ 	(void)disp;
+@@ -201,6 +214,44 @@ int main(void)
+ 	}
+ 	assert(clears == 9);
+ 
++	/* Pixel overlay forces full damage while active and 2 full-clear frames on close. */
++	struct tsm_screen_cell empty_cells[20 * 10] = {0};
++	struct kmscon_cursor cur = {0};
++	for (unsigned int settle = 0; settle < 2; ++settle) {
++		assert(bbulk_prepare(&txt, &attr) == 0);
++		assert(bbulk_draw(&txt, empty_cells, &cur) == 0);
++		assert(bbulk_render(&txt) == 0);
++	}
++	assert(bb->damage_rect_len == 0);
++
++	txt.pixel_overlay = true;
++	last_damage = (struct video_rect){0};
++	assert(bbulk_prepare(&txt, &attr) == 0);
++	assert(bbulk_draw(&txt, empty_cells, &cur) == 0);
++	assert(bbulk_render(&txt) == 0);
++	assert(bb->damage_rect_len == 1);
++	assert(last_damage.x1 == 0 && last_damage.y1 == 0);
++	assert(last_damage.x2 == 640 && last_damage.y2 == 480);
++	assert(clears == 9);
++
++	txt.pixel_overlay = false;
++	for (unsigned int frame = 0; frame < 2; ++frame) {
++		last_damage = (struct video_rect){0};
++		assert(bbulk_prepare(&txt, &attr) == 0);
++		assert(bbulk_draw(&txt, empty_cells, &cur) == 0);
++		assert(bbulk_render(&txt) == 0);
++		assert(bb->damage_rect_len == 1);
++		assert(last_damage.x1 == 0 && last_damage.y1 == 0);
++		assert(last_damage.x2 == 640 && last_damage.y2 == 480);
++	}
++	assert(clears == 11);
++
++	last_damage = (struct video_rect){0};
++	assert(bbulk_prepare(&txt, &attr) == 0);
++	assert(bbulk_draw(&txt, empty_cells, &cur) == 0);
++	assert(bbulk_render(&txt) == 0);
++	assert(bb->damage_rect_len == 0);
++
+ 	bbulk_unset(&txt);
+ 	assert(bb->cells == NULL);
+ 	assert(bb->cell_flags == NULL);
+diff --git a/tests/test_touch_kbd.c b/tests/test_touch_kbd.c
+new file mode 100644
+index 0000000..8055fc7
+--- /dev/null
++++ b/tests/test_touch_kbd.c
+@@ -0,0 +1,325 @@
++/*
++ * Unit tests for the frameless starlight touch keyboard, 4-way rotated
++ * display_blit_xrgb, and VT switch lock state.
++ */
++
++#include <assert.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "font/font.h"
++#include "input/input.h"
++#include "render/text.h"
++#include "shl/eloop.h"
++#include "touch_kbd.h"
++#include "video/drm2d_internal.h"
++#include "video/video_internal.h"
++
++struct recorded_events {
++	char buf[256];
++	size_t len;
++	unsigned int redraws;
++};
++
++static void on_key(enum kmscon_touch_key_kind kind, uint32_t ch, void *data)
++{
++	struct recorded_events *rec = data;
++
++	assert(rec->len + 2 < sizeof(rec->buf));
++	switch (kind) {
++	case KMSCON_TOUCH_KEY_CHAR:
++		rec->buf[rec->len++] = (char)ch;
++		break;
++	case KMSCON_TOUCH_KEY_BACKSPACE:
++		rec->buf[rec->len++] = '\x7f';
++		break;
++	case KMSCON_TOUCH_KEY_TAB:
++		rec->buf[rec->len++] = '\t';
++		break;
++	case KMSCON_TOUCH_KEY_ENTER:
++		rec->buf[rec->len++] = '\r';
++		break;
++	}
++	rec->buf[rec->len] = '\0';
++}
++
++static void on_redraw(void *data)
++{
++	struct recorded_events *rec = data;
++	++rec->redraws;
++}
++
++static bool send_touch(struct kmscon_touch_kbd *kbd, enum input_ev_type type, int32_t x, int32_t y,
++		       bool pressed, unsigned int lw, unsigned int lh)
++{
++	struct input_pointer_event ev = {
++		.event = type,
++		.pointer_x = x,
++		.pointer_y = y,
++		.button = 0,
++		.pressed = pressed,
++		.touch = true,
++	};
++	return kmscon_touch_kbd_pointer_event(kbd, &ev, lw, lh);
++}
++
++static void tap_touch(struct kmscon_touch_kbd *kbd, int32_t x, int32_t y, unsigned int lw,
++		      unsigned int lh)
++{
++	send_touch(kbd, POINTER_MOVED, x, y, false, lw, lh);
++	assert(send_touch(kbd, POINTER_BUTTON, x, y, true, lw, lh));
++	assert(send_touch(kbd, POINTER_BUTTON, x, y, false, lw, lh));
++}
++
++static void test_blit_rotations(void)
++{
++	/*
++	 * Simulate a portrait 4x6 physical panel (like GPD Pocket 4's native portrait panel):
++	 * sw = 4, sh = 6.
++	 * Blit a 3x2 logical rectangle at logical (lx = 1, ly = 2):
++	 *   src[0,0]=0x11  src[1,0]=0x12  src[2,0]=0x13
++	 *   src[0,1]=0x21  src[1,1]=0x22  src[2,1]=0x23
++	 */
++	const uint32_t src[6] = {
++		0x000011, 0x000012, 0x000013,
++		0x000021, 0x000022, 0x000023,
++	};
++	uint32_t fb[4 * 6];
++	struct drm2d_display d2d = {0};
++	struct display disp = {
++		.width = 4,
++		.height = 6,
++		.data = &d2d,
++	};
++	d2d.current_rb = 0;
++	d2d.rb[1].stride = 4 * sizeof(uint32_t);
++	d2d.rb[1].map = fb;
++
++	/* 1. OR_NORMAL (lw=4, lh=6): (X=1+sx, Y=2+sy) -> px=X, py=Y */
++	memset(fb, 0, sizeof(fb));
++	assert(drm2d_display_blit_xrgb(&disp, src, 1, 2, 3, 2, OR_NORMAL) == 0);
++	assert(fb[2 * 4 + 1] == 0x11 && fb[2 * 4 + 3] == 0x13);
++	assert(fb[3 * 4 + 1] == 0x21 && fb[3 * 4 + 3] == 0x23);
++
++	/* 2. OR_RIGHT (lw=6, lh=4): (X=1+sx, Y=2+sy) -> px = 4 - 1 - Y, py = X */
++	memset(fb, 0, sizeof(fb));
++	assert(drm2d_display_blit_xrgb(&disp, src, 1, 2, 3, 2, OR_RIGHT) == 0);
++	/* sx=0,sy=0 => X=1,Y=2 => px=1, py=1 */
++	assert(fb[1 * 4 + 1] == 0x11);
++	/* sx=2,sy=0 => X=3,Y=2 => px=1, py=3 */
++	assert(fb[3 * 4 + 1] == 0x13);
++	/* sx=0,sy=1 => X=1,Y=3 => px=0, py=1 */
++	assert(fb[1 * 4 + 0] == 0x21);
++	/* sx=2,sy=1 => X=3,Y=3 => px=0, py=3 */
++	assert(fb[3 * 4 + 0] == 0x23);
++
++	/* 3. OR_UPSIDE_DOWN (lw=4, lh=6): px = 3 - X, py = 5 - Y */
++	memset(fb, 0, sizeof(fb));
++	assert(drm2d_display_blit_xrgb(&disp, src, 1, 2, 3, 2, OR_UPSIDE_DOWN) == 0);
++	/* sx=0,sy=0 => X=1,Y=2 => px=2, py=3 */
++	assert(fb[3 * 4 + 2] == 0x11);
++	/* sx=2,sy=1 => X=3,Y=3 => px=0, py=2 */
++	assert(fb[2 * 4 + 0] == 0x23);
++
++	/* 4. OR_LEFT (lw=6, lh=4): px = Y, py = 5 - X */
++	memset(fb, 0, sizeof(fb));
++	assert(drm2d_display_blit_xrgb(&disp, src, 1, 2, 3, 2, OR_LEFT) == 0);
++	/* sx=0,sy=0 => X=1,Y=2 => px=2, py=4 */
++	assert(fb[4 * 4 + 2] == 0x11);
++	/* sx=2,sy=1 => X=3,Y=3 => px=3, py=2 */
++	assert(fb[2 * 4 + 3] == 0x23);
++}
++
++static void test_vt_lock_state(void)
++{
++	struct ev_eloop *eloop = NULL;
++	struct input *input = NULL;
++
++	assert(ev_eloop_new(&eloop) == 0);
++	assert(input_new(&input, eloop) == 0);
++	assert(!input_is_vt_switch_locked(input));
++	input_set_vt_switch_locked(input, true);
++	assert(input_is_vt_switch_locked(input));
++	input_set_vt_switch_locked(input, false);
++	assert(!input_is_vt_switch_locked(input));
++	input_unref(input);
++	ev_eloop_unref(eloop);
++}
++
++static void test_keyboard_interaction_and_render(const char *dump_ppm)
++{
++	struct recorded_events rec = {0};
++	struct kmscon_touch_kbd *kbd = NULL;
++	const unsigned int lw = 2560;
++	const unsigned int lh = 1600;
++	const unsigned int kh = kmscon_touch_kbd_height(lh);
++
++	assert(kh == 480);
++	assert(kmscon_touch_kbd_height(1080) == 324);
++	assert(kmscon_touch_kbd_height(500) == 180);
++	assert(kmscon_touch_kbd_height(120) == 120);
++
++	assert(kmscon_touch_kbd_new(&kbd, NULL, on_key, on_redraw, &rec) == 0);
++	assert(!kmscon_touch_kbd_is_visible(kbd));
++
++	/* Real mouse click at bottom edge must NOT summon touch keyboard */
++	struct input_pointer_event mouse_ev = {
++		.event = POINTER_BUTTON,
++		.pointer_x = (int32_t)(lw / 2),
++		.pointer_y = (int32_t)(lh - 8),
++		.button = 0,
++		.pressed = true,
++		.touch = false,
++	};
++	assert(!kmscon_touch_kbd_pointer_event(kbd, &mouse_ev, lw, lh));
++	assert(!kmscon_touch_kbd_is_visible(kbd));
++
++	/* Touchscreen tap on bottom-center 24px edge strip summons the keyboard */
++	tap_touch(kbd, (int32_t)(lw / 2), (int32_t)(lh - 10), lw, lh);
++	assert(kmscon_touch_kbd_is_visible(kbd));
++
++	/* Touch above keyboard is NOT consumed */
++	assert(!send_touch(kbd, POINTER_BUTTON, 400, (int32_t)(lh - kh - 20), true, lw, lh));
++
++	/* Geometry matching compute_layout(2560, 480) */
++	int pad_x = (int)((lw * 25u) / 1000u); /* 64 */
++	int pad_top = 48;
++	int pad_bot = 24;
++	int grid_h = (int)kh - pad_top - pad_bot; /* 251 */
++	int row_h = grid_h / 4;                   /* 62 */
++	int avail_w = (int)lw - 2 * pad_x;        /* 2432 */
++	int qwerty_w = (avail_w * 72) / 100;      /* 1751 */
++	int gap_w = (avail_w * 3) / 100;          /* 72 */
++	int num_x0 = pad_x + qwerty_w + gap_w;
++	int num_w = ((int)lw - pad_x) - num_x0;
++	int kbd_y0 = (int)(lh - kh);
++
++	int row0_y = kbd_y0 + pad_top + row_h / 2;
++	int row2_y = kbd_y0 + pad_top + 2 * row_h + row_h / 2;
++	int row3_y = kbd_y0 + pad_top + 3 * row_h + row_h / 2;
++
++	/* Tap 'q' (first key of row 0) */
++	int q_x = pad_x + qwerty_w / 20;
++	tap_touch(kbd, q_x, row0_y, lw, lh);
++	assert(strcmp(rec.buf, "q") == 0);
++
++	/* Drag from 'q' across to 'w' (second key of row 0) -> commits 'w' */
++	int w_x = pad_x + (qwerty_w * 3) / 20;
++	assert(send_touch(kbd, POINTER_BUTTON, q_x, row0_y, true, lw, lh));
++	assert(send_touch(kbd, POINTER_MOVED, w_x, row0_y, true, lw, lh));
++	assert(send_touch(kbd, POINTER_BUTTON, w_x, row0_y, false, lw, lh));
++	assert(strcmp(rec.buf, "qw") == 0);
++
++	/* Slide out above keyboard cancels key press */
++	assert(send_touch(kbd, POINTER_BUTTON, q_x, row0_y, true, lw, lh));
++	assert(send_touch(kbd, POINTER_MOVED, q_x, kbd_y0 - 30, true, lw, lh));
++	assert(send_touch(kbd, POINTER_BUTTON, q_x, kbd_y0 - 30, false, lw, lh));
++	assert(strcmp(rec.buf, "qw") == 0);
++
++	/* Tap Shift (row 2 left) -> one-shot uppercase 'Q', then next 'q' is lowercase again */
++	int shift_x = pad_x + (qwerty_w * 15) / 200;
++	tap_touch(kbd, shift_x, row2_y, lw, lh);
++	tap_touch(kbd, q_x, row0_y, lw, lh);
++	tap_touch(kbd, q_x, row0_y, lw, lh);
++	assert(strcmp(rec.buf, "qwQq") == 0);
++
++	/* Tap '#+=' (row 3 left) -> symbol layer '!' on first key */
++	int sym_x = pad_x + (qwerty_w * 14) / 200;
++	tap_touch(kbd, sym_x, row3_y, lw, lh);
++	tap_touch(kbd, q_x, row0_y, lw, lh);
++	assert(strcmp(rec.buf, "qwQq!") == 0);
++	/* Toggle '#+=' back off */
++	tap_touch(kbd, sym_x, row3_y, lw, lh);
++
++	/* Tap numpad '7' (top-left of numpad) and Enter (bottom-right of numpad) */
++	tap_touch(kbd, num_x0 + num_w / 6, row0_y, lw, lh);
++	tap_touch(kbd, num_x0 + (num_w * 5) / 6, row3_y, lw, lh);
++	assert(strcmp(rec.buf, "qwQq!7\r") == 0);
++
++	/* Render buffer with custom room chord and press active on 'y' */
++	const uint8_t cl[3] = {0xd8, 0x86, 0xc4};
++	const uint8_t cm[3] = {0xf2, 0xb5, 0xd4};
++	const uint8_t cr[3] = {0x8c, 0xd4, 0xe8};
++	kmscon_touch_kbd_set_chord(kbd, cl, cm, cr);
++
++	int y_x = pad_x + (qwerty_w * 11) / 20;
++	assert(send_touch(kbd, POINTER_BUTTON, y_x, row0_y, true, lw, lh));
++
++	struct tsm_screen_attr attr = {
++		.fr = 234,
++		.fg = 226,
++		.fb = 238,
++		.br = 22,
++		.bg = 16,
++		.bb = 20,
++	};
++	const uint32_t *pixels = NULL;
++	unsigned int out_kh = 0;
++	assert(kmscon_touch_kbd_render_buffer(kbd, lw, lh, &attr, &pixels, &out_kh) == 0);
++	assert(pixels != NULL && out_kh == kh);
++
++	uint32_t bg_px = (22u << 16) | (16u << 8) | 20u;
++	/* Outer edge at x = 0 fades to 0 -> pure background, center at x = lw/2 has hairline */
++	assert(pixels[0] == bg_px);
++	assert(pixels[lw / 2] != bg_px);
++	/* Pressed key center has radial glow blended over bg */
++	int rel_y = row0_y - kbd_y0;
++	assert(pixels[(size_t)rel_y * lw + (size_t)y_x] != bg_px);
++
++	if (dump_ppm) {
++		FILE *fp = fopen(dump_ppm, "wb");
++		assert(fp != NULL);
++		fprintf(fp, "P6\n%u %u\n255\n", lw, out_kh);
++		for (size_t i = 0; i < (size_t)lw * out_kh; ++i) {
++			uint8_t rgb[3] = {
++				(uint8_t)((pixels[i] >> 16) & 0xff),
++				(uint8_t)((pixels[i] >> 8) & 0xff),
++				(uint8_t)(pixels[i] & 0xff),
++			};
++			fwrite(rgb, 1, 3, fp);
++		}
++		fclose(fp);
++	}
++
++	assert(send_touch(kbd, POINTER_BUTTON, y_x, row0_y, false, lw, lh));
++
++	/* OLED pure black (#000000) OSC 11 background fills surface with 0x000000 */
++	attr.br = 0;
++	attr.bg = 0;
++	attr.bb = 0;
++	assert(kmscon_touch_kbd_render_buffer(kbd, lw, lh, &attr, &pixels, &out_kh) == 0);
++	assert(pixels[0] == 0x000000);
++	assert(pixels[lw / 2] != 0x000000);
++
++	/* Tap top-right collapse chevron hides keyboard */
++	tap_touch(kbd, (int32_t)(lw - 20), kbd_y0 + 12, lw, lh);
++	assert(!kmscon_touch_kbd_is_visible(kbd));
++
++	kmscon_touch_kbd_free(kbd);
++}
++
++extern struct kmscon_font_ops kmscon_font_freetype_ops;
++
++int main(int argc, char **argv)
++{
++	const char *dump_ppm = NULL;
++
++	if (argc >= 3 && strcmp(argv[1], "--dump-ppm") == 0)
++		dump_ppm = argv[2];
++
++	kmscon_font_register(&kmscon_font_8x16_ops);
++#ifdef BUILD_ENABLE_FONT_FREETYPE
++	kmscon_font_register(&kmscon_font_freetype_ops);
++#endif
++
++	test_blit_rotations();
++	test_vt_lock_state();
++	test_keyboard_interaction_and_render(dump_ppm);
++
++#ifdef BUILD_ENABLE_FONT_FREETYPE
++	kmscon_font_unregister(kmscon_font_freetype_ops.name);
++#endif
++	kmscon_font_unregister(kmscon_font_8x16_ops.name);
++	return 0;
++}
