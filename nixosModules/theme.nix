@@ -51,8 +51,18 @@ in
     environment.systemPackages = [ pkgs.kyaru.machine-theme ];
     systemd.services.machine-theme = {
       description = "Generate live machine theme";
-      wantedBy = [ "multi-user.target" ];
-      before = [ "getty.target" ];
+      wantedBy = [
+        "sysinit.target"
+        "multi-user.target"
+      ];
+      conflicts = [ "shutdown.target" ];
+      after = [ "systemd-tmpfiles-setup-dev.service" ];
+      before = [
+        "sysinit.target"
+        "getty.target"
+        "shutdown.target"
+      ];
+      unitConfig.DefaultDependencies = false;
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;

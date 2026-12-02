@@ -13,8 +13,8 @@ mod tests {
         blit_to_drm_fb, build_boot_particles, build_dest_dots, build_shutdown_particles,
         extract_fb_logo, load_bmp_from_bytes, load_captured_splash, map_touch_to_logical,
         pack_xrgb, render_boot_frame, render_shutdown_frame, render_shutdown_wait_frame,
-        resolve_bgrt_logical_offsets, run_cli, save_captured_splash, BmpImage, PanelOrient,
-        ShutdownWaitVisual,
+        resolve_bgrt_logical_offsets, resolve_boot_bgrt_source, run_cli, save_captured_splash,
+        BmpImage, DissolveConfig, PanelOrient, ShutdownWaitVisual,
     };
     use crate::greetd::{load_wayland_desktop_session, GreetdClient};
     use crate::pam::{drain_pam_envlist, finalize_child_env, prepare_pam_env_vars};
@@ -1120,9 +1120,10 @@ wlan0\t005CA8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0
         app.boot_finished = true;
         let t = app.t0 + 5.0;
 
-        // 1) Closed by default: pure night sky, zero chime icons
+        // 1) Closed by default: pure night sky, zero chime icons, no 1003 motion tracking
         let closed_frame = String::from_utf8(app.render_frame(Some(t))).unwrap();
         assert!(closed_frame.contains("lucent-academy"));
+        assert!(!closed_frame.contains("\x1b[?1003h"));
         assert!(!closed_frame.contains('\u{23fe}'));
         assert!(!closed_frame.contains('\u{21bb}'));
         assert!(!closed_frame.contains('\u{23fb}'));
@@ -1140,6 +1141,8 @@ wlan0\t005CA8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0
         assert!(!app.touch_kbd_open);
 
         let open_frame = String::from_utf8(app.render_frame(Some(t))).unwrap();
+        assert!(open_frame.contains("\x1b[?1003h"));
+        assert!(!open_frame.contains("\x1b[?1003l"));
         assert!(open_frame.contains('\u{2802}'));
         assert!(open_frame.contains('\u{23fe}'));
         assert!(open_frame.contains('\u{21bb}'));
@@ -1147,7 +1150,37 @@ wlan0\t005CA8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0
         assert!(!open_frame.contains("kbd=on"));
         app.password.clear();
 
-        // 3) Clicking `row == 1` right below `<hostname>` again dismisses wind-chime cleanly without accidentally triggering `Sleep`!
+        // 3) SGR hover motion `\x1b[<35;col;rowM` updates `power_menu_idx` and lights hovered icon in `theme.accent`!
+        let sgr_col1 = app.canvas.cols - 2; // 1-based column over chime_col (`cols - 3`)
+        let (hover_ev, rem) = parse_ansi_input(&format!("\x1b[<35;{sgr_col1};6M"));
+        assert!(rem.is_empty());
+        assert_eq!(
+            hover_ev,
+            vec![InputEvent::Pointer {
+                action: PointerAction::Move,
+                button: 3,
+                col: sgr_col1 - 1,
+                row: 5,
+            }]
+        );
+        for ev in &hover_ev {
+            app.handle_event(ev);
+        }
+        assert_eq!(app.power_menu_idx, 1); // `row == 5` highlights Reboot (`draw_row 4`, hitbox `4..=5`)!
+        let hover_frame = String::from_utf8(app.render_frame(Some(t))).unwrap();
+        // `theme.accent` is `#7EC4FC` -> `(126, 196, 252)` on `'↻'`
+        assert!(hover_frame.contains("38;2;126;196;252"));
+        assert!(hover_frame.contains('\u{21bb}'));
+
+        // Hover over `row == 7` (1-based `8`) -> highlights PowerOff (`idx == 2`), then back to `row == 3` (`Sleep`, `idx == 0`)
+        let (hover_seq2, _) =
+            parse_ansi_input(&format!("\x1b[<35;{sgr_col1};8M\x1b[<35;{sgr_col1};4M"));
+        app.handle_event(&hover_seq2[0]);
+        assert_eq!(app.power_menu_idx, 2);
+        app.handle_event(&hover_seq2[1]);
+        assert_eq!(app.power_menu_idx, 0);
+
+        // 4) Clicking `row == 1` right below `<hostname>` again dismisses wind-chime cleanly and disables `\x1b[?1003l`!
         app.handle_event(&InputEvent::Pointer {
             action: PointerAction::Press,
             button: 0,
@@ -1156,8 +1189,10 @@ wlan0\t005CA8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0
         });
         assert!(!app.power_menu_open);
         assert_eq!(app.last_power_action, None);
+        let dismiss_frame = String::from_utf8(app.render_frame(Some(t))).unwrap();
+        assert!(dismiss_frame.contains("\x1b[?1003l"));
 
-        // 4) F12 (`\x1b[24~`) + Down/Up (`\x1b[B`/`\x1b[A`) navigation + Escape
+        // 5) F12 (`\x1b[24~`) + Down/Up (`\x1b[B`/`\x1b[A`) navigation + Escape
         let (seq, _) = parse_ansi_input("\x1b[24~\x1b[B\x1b[B\x1b[A");
         assert_eq!(
             seq,
@@ -1177,7 +1212,7 @@ wlan0\t005CA8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0
         app.handle_event(&InputEvent::Key(KeyKind::Escape));
         assert!(!app.power_menu_open);
 
-        // 5) F12 + Enter executes `Sleep` -> enters Locked ("closed") posture
+        // 6) F12 + Enter executes `Sleep` -> enters Locked ("closed") posture
         app.handle_event(&InputEvent::Key(KeyKind::F12));
         app.handle_event(&InputEvent::Key(KeyKind::Enter));
         assert!(!app.power_menu_open);
@@ -1185,7 +1220,7 @@ wlan0\t005CA8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0
         assert_eq!(app.mode, StageMode::Locked);
         assert_eq!(app.pick_pose_and_offset(t).0, "closed");
 
-        // 6) Generous 2-row icon hitbox: open from Locked at row 1, then click row 6 (`PowerOff` slot `5..=7`)
+        // 7) Top-tip of 24px I-beam aimed at `'↻'` (`row 4`) reports `row == 5` (1-based `6`) -> MUST trigger `Reboot` (NOT `PowerOff`!)
         app.handle_event(&InputEvent::Pointer {
             action: PointerAction::Press,
             button: 0,
@@ -1193,12 +1228,34 @@ wlan0\t005CA8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0
             row: 1,
         });
         assert!(app.power_menu_open);
-        let _ = app.render_frame(Some(t)); // populate chime hitboxes
+        let _ = app.render_frame(Some(t));
+        let (click_row5, _) =
+            parse_ansi_input(&format!("\x1b[<0;{sgr_col1};6M\x1b[<0;{sgr_col1};6m"));
+        for ev in &click_row5 {
+            app.handle_event(ev);
+        }
+        assert!(!app.power_menu_open);
+        assert_eq!(app.last_power_action, Some(PowerAction::Reboot));
+        assert_eq!(app.mode, StageMode::PoweringDown);
+        let after_reboot_click = String::from_utf8(app.render_frame(Some(t))).unwrap();
+        assert!(after_reboot_click.contains("\x1b[?1003l"));
+
+        // 8) Reset mode and verify `PowerOff` hitbox (`6..=7`) triggers `PowerOff` at `row == 7`
+        app.mode = StageMode::Login;
+        app.last_power_action = None;
+        app.handle_event(&InputEvent::Pointer {
+            action: PointerAction::Press,
+            button: 0,
+            col: app.canvas.cols - 4,
+            row: 0,
+        });
+        assert!(app.power_menu_open);
+        let _ = app.render_frame(Some(t));
         app.handle_event(&InputEvent::Pointer {
             action: PointerAction::Press,
             button: 0,
             col: app.canvas.cols - 5,
-            row: 6,
+            row: 7,
         });
         assert!(!app.power_menu_open);
         assert_eq!(app.last_power_action, Some(PowerAction::PowerOff));
@@ -1365,6 +1422,38 @@ wlan0\t005CA8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0
         // Full-screen non-black pattern (>50% screen area) MUST be rejected!
         let noisy_fb = vec![120u8; fb_stride * fb_h as usize];
         assert!(extract_fb_logo(&noisy_fb, fb_w, fb_h, fb_stride, 32, 16, 8, 8, 8, 0, 8).is_none());
+
+        // Verify default fallback order: `/efi/EFI/el2/bgrt`, `/boot/EFI/el2/bgrt`, `/run/bgrt-captured`
+        let def_cfg = DissolveConfig::default();
+        assert_eq!(
+            def_cfg.captured_prefixes,
+            vec![
+                PathBuf::from("/efi/EFI/el2/bgrt"),
+                PathBuf::from("/boot/EFI/el2/bgrt"),
+                PathBuf::from("/run/bgrt-captured"),
+            ]
+        );
+        let efi_pfx = tmp.path().join("efi/EFI/el2/bgrt");
+        let boot_pfx = tmp.path().join("boot/EFI/el2/bgrt");
+        save_captured_splash(&boot_pfx, &cropped, 200, 90).unwrap();
+        let chain = vec![efi_pfx.clone(), boot_pfx.clone(), prefix.clone()];
+        let (_, rx1, ry1, _) =
+            resolve_boot_bgrt_source(&tmp.path().join("no_sysfs"), &chain).unwrap();
+        assert_eq!((rx1, ry1), (Some(200), Some(90))); // picks `/boot/EFI/el2/bgrt` before `/run/bgrt-captured`
+
+        // Once `/efi/EFI/el2/bgrt.{bmp,json}` exists (written by `el2/launcher.c`), it wins priority!
+        fs::create_dir_all(efi_pfx.parent().unwrap()).unwrap();
+        fs::write(efi_pfx.with_extension("bmp"), make_24bpp_bmp(32, 20, |_, _| (9, 88, 210)))
+            .unwrap();
+        fs::write(
+            efi_pfx.with_extension("json"),
+            "{\"xoffset\":1080,\"yoffset\":512,\"status\":5}\n",
+        )
+        .unwrap();
+        let (efi_img, rx2, ry2, rst2) =
+            resolve_boot_bgrt_source(&tmp.path().join("no_sysfs"), &chain).unwrap();
+        assert_eq!((efi_img.width, efi_img.height), (32, 20));
+        assert_eq!((rx2, ry2, rst2), (Some(1080), Some(512), 5));
 
         // Verify `bgrt-dissolve` automatically picks up `--captured-prefix` when `/sys/firmware/acpi/bgrt` is absent
         let ppm_dir = tmp.path().join("captured_ppm");

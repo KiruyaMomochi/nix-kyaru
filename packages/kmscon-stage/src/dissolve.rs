@@ -433,6 +433,24 @@ pub fn load_captured_splash(prefix: &Path) -> Option<(BmpImage, i32, i32, i32)> 
     Some((img, xoff, yoff, status))
 }
 
+pub fn resolve_boot_bgrt_source(
+    sysfs_bgrt: &Path,
+    fallback_prefixes: &[PathBuf],
+) -> Option<(BmpImage, Option<i32>, Option<i32>, i32)> {
+    if let Some(img) = load_bmp_file(&sysfs_bgrt.join("image")) {
+        let status = read_sysfs_int(sysfs_bgrt, "status").unwrap_or(1);
+        let xoff = read_sysfs_int(sysfs_bgrt, "xoffset");
+        let yoff = read_sysfs_int(sysfs_bgrt, "yoffset");
+        return Some((img, xoff, yoff, status));
+    }
+    for prefix in fallback_prefixes {
+        if let Some((img, cx, cy, cst)) = load_captured_splash(prefix) {
+            return Some((img, Some(cx), Some(cy), cst));
+        }
+    }
+    None
+}
+
 const FBIOGET_VSCREENINFO: c_ulong = 0x4600;
 const FBIOGET_FSCREENINFO: c_ulong = 0x4602;
 
@@ -2477,7 +2495,7 @@ fn wait_page_flip(fd: c_int, pending: &mut bool, timeout_ms: c_int) -> bool {
 pub struct DissolveConfig {
     pub bmp_path: Option<PathBuf>,
     pub sysfs_bgrt: PathBuf,
-    pub captured_prefix: PathBuf,
+    pub captured_prefixes: Vec<PathBuf>,
     pub capture_early_prefix: Option<PathBuf>,
     pub fbdev_path: PathBuf,
     pub sysfs_power: PathBuf,
@@ -2510,7 +2528,11 @@ impl Default for DissolveConfig {
         Self {
             bmp_path: None,
             sysfs_bgrt: PathBuf::from("/sys/firmware/acpi/bgrt"),
-            captured_prefix: PathBuf::from("/run/bgrt-captured"),
+            captured_prefixes: vec![
+                PathBuf::from("/efi/EFI/el2/bgrt"),
+                PathBuf::from("/boot/EFI/el2/bgrt"),
+                PathBuf::from("/run/bgrt-captured"),
+            ],
             capture_early_prefix: None,
             fbdev_path: PathBuf::from("/dev/fb0"),
             sysfs_power: PathBuf::from("/sys/class/power_supply"),
@@ -3556,7 +3578,7 @@ fn print_usage(prog: &str) {
         "Usage: {prog} [options]\n\n\
          Options:\n\
          \x20 --capture-early <prefix>  Capture UEFI GOP splash from /dev/fb0 to <prefix>.bmp/.json\n\
-         \x20 --captured-prefix <pfx>   Fallback captured splash prefix (default: /run/bgrt-captured)\n\
+         \x20 --captured-prefix <pfx>   Fallback splash prefix (default: /efi/EFI/el2/bgrt, /boot/EFI/el2/bgrt, /run/bgrt-captured)\n\
          \x20 --fbdev <path>            Framebuffer device for --capture-early (default: /dev/fb0)\n\
          \x20 --shutdown                Play 650ms inward star-convergence to #000000\n\
          \x20 --oled-battery-black      Sink target bg to #000000 when running on battery\n\
@@ -3613,7 +3635,7 @@ pub fn run_cli(args: &[String]) -> i32 {
                 Err(rc) => return rc,
             },
             "--captured-prefix" => match next_val(arg) {
-                Ok(v) => cfg.captured_prefix = PathBuf::from(v),
+                Ok(v) => cfg.captured_prefixes = vec![PathBuf::from(v)],
                 Err(rc) => return rc,
             },
             "--fbdev" => match next_val(arg) {
@@ -3828,14 +3850,6 @@ pub fn run_cli(args: &[String]) -> i32 {
     let mut sys_yoff = None;
     let from_sysfs = cfg.bmp_path.is_none();
 
-    if !cfg.shutdown_mode && from_sysfs {
-        if let Some(st) = read_sysfs_int(&cfg.sysfs_bgrt, "status") {
-            bgrt_status = st;
-        }
-        sys_xoff = read_sysfs_int(&cfg.sysfs_bgrt, "xoffset");
-        sys_yoff = read_sysfs_int(&cfg.sysfs_bgrt, "yoffset");
-    }
-
     let bmp = if cfg.shutdown_mode {
         None
     } else if let Some(p) = &cfg.bmp_path {
@@ -3846,11 +3860,11 @@ pub fn run_cli(args: &[String]) -> i32 {
                 return 1;
             }
         }
-    } else if let Some(img) = load_bmp_file(&cfg.sysfs_bgrt.join("image")) {
-        Some(img)
-    } else if let Some((img, cx, cy, cst)) = load_captured_splash(&cfg.captured_prefix) {
-        sys_xoff = Some(cx);
-        sys_yoff = Some(cy);
+    } else if let Some((img, cx, cy, cst)) =
+        resolve_boot_bgrt_source(&cfg.sysfs_bgrt, &cfg.captured_prefixes)
+    {
+        sys_xoff = cx;
+        sys_yoff = cy;
         bgrt_status = cst;
         Some(img)
     } else {

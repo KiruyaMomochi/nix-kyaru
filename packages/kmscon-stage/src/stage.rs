@@ -408,6 +408,7 @@ pub enum KeyKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PointerAction {
     Press,
+    Move,
     Drag,
     Release,
 }
@@ -458,13 +459,17 @@ fn parse_sgr_mouse(rem: &str) -> Option<(Option<InputEvent>, usize)> {
 
     let is_motion = (raw_btn & 32) != 0;
     let base_btn = raw_btn & !32;
-    if base_btn == 64 || base_btn == 65 {
+    if (base_btn & 64) != 0 {
         return Some((None, consumed));
     }
-    let action = if suffix == b'm' {
+    let action = if is_motion {
+        if (base_btn & 3) == 3 {
+            PointerAction::Move
+        } else {
+            PointerAction::Drag
+        }
+    } else if suffix == b'm' {
         PointerAction::Release
-    } else if is_motion {
-        PointerAction::Drag
     } else {
         PointerAction::Press
     };
@@ -976,10 +981,22 @@ impl KmsconStageApp {
         self.canvas.resize(cols, rows, bg);
     }
 
+    pub fn set_power_menu_open(&mut self, open: bool) {
+        if self.power_menu_open == open {
+            return;
+        }
+        self.power_menu_open = open;
+        if open {
+            self.pending_osc.push_str("\x1b[?1003h");
+        } else {
+            self.pending_osc.push_str("\x1b[?1003l\x1b[?1002h");
+        }
+    }
+
     pub fn set_lock_mode(&mut self, locked: bool) {
         if locked {
             self.mode = StageMode::Locked;
-            self.power_menu_open = false;
+            self.set_power_menu_open(false);
             self.password.clear();
             self.touch_kbd_open = false;
             self.pending_osc.push_str("\x1b]777;kbd=off\x07");
@@ -990,7 +1007,7 @@ impl KmsconStageApp {
     }
 
     pub fn execute_power_action(&mut self, action: PowerAction) {
-        self.power_menu_open = false;
+        self.set_power_menu_open(false);
         self.last_power_action = Some(action);
         match action {
             PowerAction::Sleep => {
@@ -1317,7 +1334,7 @@ impl KmsconStageApp {
 
     pub fn render_shell_banner_frame(&mut self, now_opt: Option<f64>) -> Vec<u8> {
         let now = now_opt.unwrap_or_else(monotonic_sec);
-        self.power_menu_open = false;
+        self.set_power_menu_open(false);
         self.refresh_power_mode(now, false);
         let room = self.room_for_vt(self.vt_num);
         let bg = self.current_bg(Some(now));
@@ -1419,11 +1436,34 @@ impl KmsconStageApp {
         }
     }
 
+    fn wind_chime_slots(
+        &self,
+    ) -> Option<[(usize, PowerAction, usize, usize, usize, usize, usize); 3]> {
+        if self.canvas.cols < 28 || self.canvas.rows < 8 {
+            return None;
+        }
+        let cols = self.canvas.cols;
+        let chime_col = cols.saturating_sub(3);
+        let hit_c0 = chime_col.saturating_sub(3);
+        let hit_c1 = cols.saturating_sub(1);
+        let max_r = self.canvas.rows.saturating_sub(1);
+        // Shift each slot hitbox to `draw_row ..= draw_row + 1` so aiming the top tip
+        // of kmscon's center-hotspot I-beam cursor at `draw_row` always hits that icon.
+        Some([
+            (0, PowerAction::Sleep, 2, 2, 3, hit_c0, hit_c1),
+            (1, PowerAction::Reboot, 4, 4, 5, hit_c0, hit_c1),
+            (2, PowerAction::PowerOff, 6, 6, 7.min(max_r), hit_c0, hit_c1),
+        ])
+    }
+
     fn draw_wind_chime_menu(&mut self, room: &RoomPalette, bg: Rgb) {
         self.power_item_hitboxes.clear();
-        if !self.power_menu_open || self.canvas.cols < 28 || self.canvas.rows < 8 {
+        if !self.power_menu_open {
             return;
         }
+        let Some(slots) = self.wind_chime_slots() else {
+            return;
+        };
 
         let cols = self.canvas.cols;
         let chime_col = cols.saturating_sub(3);
@@ -1443,16 +1483,7 @@ impl KmsconStageApp {
                 .put_char(chime_col as isize, r, '\u{2802}', thread_fg, None, false);
         }
 
-        let hit_c0 = chime_col.saturating_sub(3);
-        let hit_c1 = cols.saturating_sub(1);
-        let max_r = self.canvas.rows.saturating_sub(1);
-        let slots: [(usize, PowerAction, usize, usize, usize); 3] = [
-            (0, PowerAction::Sleep, 2, 2, 2),
-            (1, PowerAction::Reboot, 4, 3, 4),
-            (2, PowerAction::PowerOff, 6, 5, 7.min(max_r)),
-        ];
-
-        for &(idx, act, draw_row, r0, r1) in &slots {
+        for &(idx, act, draw_row, r0, r1, hit_c0, hit_c1) in &slots {
             let focused = idx == self.power_menu_idx;
             let fg = if focused {
                 self.theme.accent
@@ -2181,8 +2212,9 @@ impl KmsconStageApp {
                     if self.mode == StageMode::Locked {
                         self.mode = StageMode::Login;
                     }
-                    self.power_menu_open = !self.power_menu_open;
-                    if self.power_menu_open {
+                    let next_open = !self.power_menu_open;
+                    self.set_power_menu_open(next_open);
+                    if next_open {
                         self.power_menu_idx = 0;
                     }
                     return false;
@@ -2190,7 +2222,7 @@ impl KmsconStageApp {
                 if self.power_menu_open {
                     match k {
                         KeyKind::Escape => {
-                            self.power_menu_open = false;
+                            self.set_power_menu_open(false);
                         }
                         KeyKind::Up | KeyKind::Left => {
                             let n = PowerAction::ALL.len();
@@ -2206,7 +2238,7 @@ impl KmsconStageApp {
                             self.execute_power_action(act);
                         }
                         _ => {
-                            self.power_menu_open = false;
+                            self.set_power_menu_open(false);
                         }
                     }
                     return false;
@@ -2220,11 +2252,35 @@ impl KmsconStageApp {
             InputEvent::Pointer {
                 action, col, row, ..
             } => {
+                let col = *col;
+                let row = *row;
+
+                if *action == PointerAction::Move || *action == PointerAction::Drag {
+                    if self.power_menu_open {
+                        if !self.power_item_hitboxes.is_empty() {
+                            for (idx, &(_, r0, r1, c0, c1)) in
+                                self.power_item_hitboxes.iter().enumerate()
+                            {
+                                if (r0..=r1).contains(&row) && (c0..=c1).contains(&col) {
+                                    self.power_menu_idx = idx;
+                                    break;
+                                }
+                            }
+                        } else if let Some(slots) = self.wind_chime_slots() {
+                            for &(idx, _, _, r0, r1, c0, c1) in &slots {
+                                if (r0..=r1).contains(&row) && (c0..=c1).contains(&col) {
+                                    self.power_menu_idx = idx;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    return false;
+                }
+
                 if *action != PointerAction::Press {
                     return false;
                 }
-                let col = *col;
-                let row = *row;
 
                 let host_c0 = self
                     .hostname_hitbox
@@ -2238,13 +2294,26 @@ impl KmsconStageApp {
                 // - Tapping any wind-chime icon slot executes it immediately
                 // - Tapping `<hostname>` again or anywhere outside dismisses cleanly
                 if self.power_menu_open {
-                    for &(act, r0, r1, c0, c1) in &self.power_item_hitboxes {
-                        if (r0..=r1).contains(&row) && (c0..=c1).contains(&col) {
-                            self.execute_power_action(act);
-                            return false;
+                    if !self.power_item_hitboxes.is_empty() {
+                        for (idx, &(act, r0, r1, c0, c1)) in
+                            self.power_item_hitboxes.iter().enumerate()
+                        {
+                            if (r0..=r1).contains(&row) && (c0..=c1).contains(&col) {
+                                self.power_menu_idx = idx;
+                                self.execute_power_action(act);
+                                return false;
+                            }
+                        }
+                    } else if let Some(slots) = self.wind_chime_slots() {
+                        for &(idx, act, _, r0, r1, c0, c1) in &slots {
+                            if (r0..=r1).contains(&row) && (c0..=c1).contains(&col) {
+                                self.power_menu_idx = idx;
+                                self.execute_power_action(act);
+                                return false;
+                            }
                         }
                     }
-                    self.power_menu_open = false;
+                    self.set_power_menu_open(false);
                     return false;
                 }
 
@@ -2254,7 +2323,7 @@ impl KmsconStageApp {
                     if self.mode == StageMode::Locked {
                         self.mode = StageMode::Login;
                     }
-                    self.power_menu_open = true;
+                    self.set_power_menu_open(true);
                     self.power_menu_idx = 0;
                     return false;
                 }
@@ -2519,7 +2588,7 @@ impl KmsconStageApp {
             }
             write_all_fd(
                 self.out_fd,
-                b"\x1b]777;vtlock=0\x07\x1b]777;kbd=off\x07\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?7h\x1b[0m",
+                b"\x1b]777;vtlock=0\x07\x1b]777;kbd=off\x07\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?7h\x1b[0m",
             );
             self.stop = true;
             handoff_exit_outer_kmscon(false);

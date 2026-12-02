@@ -135,12 +135,6 @@ let
     else
       "auto";
 
-  bgrtCaptureCommand = escapeShellArgs [
-    bgrtExe
-    "--capture-early"
-    "/run/bgrt-captured"
-  ];
-
   bgrtBootCommand = escapeShellArgs (
     [
       bgrtExe
@@ -418,39 +412,15 @@ in
     # 4. Early Boot 2-Stage Bezier BGRT Dissolve (`bgrt-dissolve.service`)
     # --------------------------------------------------------------------------
     (mkIf cfg.bgrtDissolve.enable {
-      systemd.services.bgrt-capture = {
-        description = "Capture early simpledrm firmware splash before native KMS driver takeover";
-        wantedBy = [ "sysinit.target" ];
-        before = [
-          "systemd-udev-trigger.service"
-          "systemd-modules-load.service"
-          "bgrt-dissolve.service"
-        ];
-        unitConfig = {
-          DefaultDependencies = false;
-          Conflicts = [ "shutdown.target" ];
-          ConditionPathExists = [
-            "!/sys/firmware/acpi/bgrt/image"
-            "/dev/fb0"
-          ];
-        };
-        serviceConfig = {
-          Type = "oneshot";
-          RemainAfterExit = true;
-          ExecStart = bgrtCaptureCommand;
-          SuccessExitStatus = "0 1";
-        };
-      };
-
       systemd.services.bgrt-dissolve = {
         description = "Dissolve UEFI BGRT firmware splash into kmscon-stage sleeping portrait";
         wantedBy = [ "graphical.target" ];
         after =
           [
-            "bgrt-capture.service"
             "systemd-udev-trigger.service"
             "systemd-vconsole-setup.service"
           ]
+          ++ optional (config.fileSystems ? "/efi") "efi.mount"
           ++ optional config.kyaru.theme.enable "machine-theme.service";
         wants = optional config.kyaru.theme.enable "machine-theme.service";
         before = [
