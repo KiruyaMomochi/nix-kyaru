@@ -1325,40 +1325,7 @@ impl KmsconStageApp {
                     if b_col > min_left_bound {
                         self.canvas
                             .put_text(b_col as isize, 0, &bat_str, bat_col_rgb, None, false);
-                        right_anchor = b_col;
                     }
-                }
-            }
-        }
-
-        // Quiet tether indicator when tethered to a companion phone's Wi-Fi hotspot
-        if let Some(hs) = self
-            .companion_stars
-            .iter()
-            .find(|s| s.online && s.via == Some(PeerVia::Hotspot))
-        {
-            let hs_text = match hs.battery_pct {
-                Some(pct) => format!(" {pct}%"),
-                None => format!(" {}", hs.label),
-            };
-            let hs_w = 1 + str_display_width(&hs_text);
-            let hs_col_rgb = match hs.battery_pct {
-                Some(pct) if pct <= 20 => self.theme.err_coral,
-                _ => hs.color,
-            };
-            if right_anchor > hs_w + 2 {
-                let h_col = right_anchor - hs_w - 2;
-                if h_col > min_left_bound {
-                    self.canvas
-                        .put_braille(h_col as isize, 0, 0x36, hs_col_rgb, 0.94, None);
-                    self.canvas.put_text(
-                        (h_col + 1) as isize,
-                        0,
-                        &hs_text,
-                        lerp_rgb(bg, hs_col_rgb, 0.88),
-                        None,
-                        false,
-                    );
                 }
             }
         }
@@ -1490,7 +1457,7 @@ impl KmsconStageApp {
                         suffix.push_str(&format!(" {pct}%"));
                     }
                     if let Some(vtag) = star.via.and_then(PeerVia::short_tag) {
-                        suffix.push_str(&format!("  {vtag}"));
+                        suffix.push_str(&format!(" {vtag}"));
                     }
                     if !suffix.is_empty() {
                         let suf_col = txt_col + name_w;
