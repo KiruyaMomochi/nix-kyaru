@@ -771,41 +771,6 @@ static void draw_elliptical_glow(uint32_t *buf, unsigned int bw, unsigned int bh
 	}
 }
 
-static void draw_underline_bar(uint32_t *buf, unsigned int bw, unsigned int bh, int cx, int uy,
-			       int bar_w, int thickness, struct kbd_rgb col,
-			       unsigned int peak_alpha)
-{
-	int half = max(6, bar_w / 2);
-	int feather = max(3, half * 28 / 100);
-	int x0 = max(0, cx - half);
-	int x1 = min((int)bw - 1, cx + half);
-
-	for (int x = x0; x <= x1; ++x) {
-		int dist_edge = half - abs(x - cx);
-		unsigned int h_scale = 1024u;
-		if (dist_edge < feather)
-			h_scale = smoothstep_q10((unsigned int)((dist_edge * 1024) / feather));
-		unsigned int a_main = (peak_alpha * h_scale + 512u) >> 10;
-		if (!a_main)
-			continue;
-
-		for (int dy = 0; dy < thickness; ++dy) {
-			int py = uy + dy;
-			if (py >= 0 && py < (int)bh)
-				blend_pixel(&buf[(size_t)py * bw + (size_t)x], col, a_main);
-		}
-		/* Subtle 1px vertical halo above and below for a feathered luminous filament */
-		unsigned int a_halo = a_main / 5u;
-		if (a_halo) {
-			if (uy - 1 >= 0 && uy - 1 < (int)bh)
-				blend_pixel(&buf[(size_t)(uy - 1) * bw + (size_t)x], col, a_halo);
-			if (uy + thickness >= 0 && uy + thickness < (int)bh)
-				blend_pixel(&buf[(size_t)(uy + thickness) * bw + (size_t)x], col,
-					    a_halo);
-		}
-	}
-}
-
 static char slot_active_char(const struct kmscon_touch_kbd *kbd, const struct kbd_slot_def *s)
 {
 	if (kbd->sym_active)
@@ -1140,7 +1105,7 @@ int kmscon_touch_kbd_render_buffer(struct kmscon_touch_kbd *kbd, unsigned int lw
 		}
 	}
 
-	/* 4. Resting glow (~8%) on Enter key + active press radial glow & luminous underlines */
+	/* 4. Active press dual-layer starlight bloom & sticky toggle aura (clean resting glass) */
 	for (size_t i = 0; i < KBD_SLOT_COUNT; ++i) {
 		const struct kbd_slot_def *s = &kbd_slots[i];
 		struct kbd_rect r = slot_rect(&L, i, false);
@@ -1150,30 +1115,16 @@ int kmscon_touch_kbd_render_buffer(struct kmscon_touch_kbd *kbd, unsigned int lw
 		bool is_sticky = (s->action == ACT_SHIFT && kbd->shift_active) ||
 				 (s->action == ACT_SYM && kbd->sym_active);
 
-		if (s->action == ACT_ENTER && !is_pressed) {
-			struct kbd_rgb ec = mix_rgb(c_mid, c_right, 165);
-			draw_elliptical_glow(kbd->pixels, lw, kh, r.cx, r.cy, (r.w * 58) / 100,
-					     (r.h * 58) / 100, ec, 20); /* ~8% resting glow */
-		}
-
 		if (is_pressed) {
-			int rx = (s->zone == ZONE_COLLAPSE) ? max(22, r.w / 2) : (r.w * 65) / 100;
-			int ry = (s->zone == ZONE_COLLAPSE) ? max(14, r.h / 2) : (r.h * 68) / 100;
-			/* Soft elliptical radial glow (~28% chord color at center) */
-			draw_elliptical_glow(kbd->pixels, lw, kh, r.cx, r.cy, rx, ry, kc, 72);
-
-			if (s->zone != ZONE_COLLAPSE) {
-				int uy = r.cy + (L.row_h * 27) / 100;
-				int bar_w = clamp_i((r.w * 44) / 100, 14, L.row_h * 3);
-				/* Crisp 2px feathered luminous underline (~82% chord color) */
-				draw_underline_bar(kbd->pixels, lw, kh, r.cx, uy, bar_w, 2, kc,
-						   209);
-			}
+			int rx = (s->zone == ZONE_COLLAPSE) ? max(22, r.w / 2) : (r.w * 68) / 100;
+			int ry = (s->zone == ZONE_COLLAPSE) ? max(14, r.h / 2) : (r.h * 70) / 100;
+			/* Outer soft elliptical star-bloom + subtle luminous inner core */
+			draw_elliptical_glow(kbd->pixels, lw, kh, r.cx, r.cy, rx, ry, kc, 64);
+			draw_elliptical_glow(kbd->pixels, lw, kh, r.cx, r.cy, max(8, rx / 2),
+					     max(8, ry / 2), kc, 42);
 		} else if (is_sticky) {
-			int uy = r.cy + (L.row_h * 27) / 100;
-			int bar_w = clamp_i((r.w * 42) / 100, 14, L.row_h * 2);
-			/* Active sticky toggles keep a 1px luminous underline bar */
-			draw_underline_bar(kbd->pixels, lw, kh, r.cx, uy, bar_w, 1, kc, 184);
+			draw_elliptical_glow(kbd->pixels, lw, kh, r.cx, r.cy, (r.w * 52) / 100,
+					     (r.h * 54) / 100, kc, 40);
 		}
 	}
 
@@ -1190,7 +1141,7 @@ int kmscon_touch_kbd_render_buffer(struct kmscon_touch_kbd *kbd, unsigned int lw
 
 		struct kbd_rgb label_col;
 		unsigned int opacity;
-		int label_cy = (s->zone == ZONE_COLLAPSE) ? r.cy : (r.cy - 2);
+		int label_cy = r.cy;
 
 		if (s->style == STYLE_ENTER) {
 			struct kbd_rgb ec = mix_rgb(c_mid, c_right, 165);
