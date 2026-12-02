@@ -18,7 +18,7 @@ in
     # Rebuild it with the Plasma session's XDG_DATA_DIRS (the cache file is keyed on it);
     # with no session running there is nothing to refresh.
     home.activation.kbuildsycoca = lib.hm.dag.entryAfter [ "linkGeneration" ] ''
-      dataDirs=$(${pkgs.systemd}/bin/systemctl --user show-environment 2>/dev/null \
+      dataDirs=$( (${pkgs.systemd}/bin/systemctl --user show-environment 2>/dev/null || true) \
         | ${pkgs.gnused}/bin/sed -n 's/^XDG_DATA_DIRS=//p')
       if [ -n "$dataDirs" ]; then
         run env XDG_DATA_DIRS="$dataDirs" ${pkgs.kdePackages.kservice}/bin/kbuildsycoca6 >/dev/null 2>&1 || true
