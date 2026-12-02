@@ -1261,10 +1261,11 @@ impl KmsconStageApp {
             room.dim_col
         };
 
+        let active_vt_fg = lerp_rgb(room.fg, room.c_left, 0.58);
         for i in 1..=self.vt_count {
             let c = 2 + (i - 1) * 3;
             let fg = if i == self.vt_num {
-                room.fg
+                active_vt_fg
             } else {
                 inactive_vt_fg
             };
@@ -1316,7 +1317,7 @@ impl KmsconStageApp {
                 let bat_col_rgb = if !self.power_status.charging_or_ac && cap <= 20 {
                     self.theme.err_coral
                 } else if self.power_status.charging_or_ac {
-                    room.vt_col
+                    lerp_rgb(room.dim_col, room.fg, 0.42)
                 } else {
                     room.dim_col
                 };
@@ -1381,14 +1382,16 @@ impl KmsconStageApp {
 
             let twinkle = 0.74 + 0.26 * (rel_t * 1.85 + star.phase).sin();
             let nearby = star.via.map(PeerVia::is_nearby).unwrap_or(false);
+            // Glaze companion star color slightly toward the room's night atmosphere
+            let s_col = lerp_rgb(star.color, room.c_mid, 0.22);
 
             if nearby {
                 self.canvas.put_braille(
                     col as isize,
                     row as isize,
                     0x36,
-                    star.color,
-                    appear * twinkle * 0.96,
+                    s_col,
+                    appear * twinkle * 0.92,
                     None,
                 );
                 if col > 0 {
@@ -1396,8 +1399,8 @@ impl KmsconStageApp {
                         (col - 1) as isize,
                         row as isize,
                         0x10,
-                        star.color,
-                        appear * twinkle * 0.42,
+                        s_col,
+                        appear * twinkle * 0.38,
                         None,
                     );
                 }
@@ -1406,8 +1409,8 @@ impl KmsconStageApp {
                         (col + 1) as isize,
                         row as isize,
                         0x02,
-                        star.color,
-                        appear * twinkle * 0.42,
+                        s_col,
+                        appear * twinkle * 0.38,
                         None,
                     );
                 }
@@ -1421,8 +1424,8 @@ impl KmsconStageApp {
                     col as isize,
                     row as isize,
                     core_bits,
-                    star.color,
-                    appear * twinkle * 0.84,
+                    s_col,
+                    appear * twinkle * 0.80,
                     None,
                 );
                 if col > 0 {
@@ -1430,8 +1433,8 @@ impl KmsconStageApp {
                         (col - 1) as isize,
                         row as isize,
                         0x10,
-                        star.color,
-                        appear * twinkle * 0.25,
+                        s_col,
+                        appear * twinkle * 0.22,
                         None,
                     );
                 }
@@ -1442,7 +1445,7 @@ impl KmsconStageApp {
                 let name_w = str_display_width(&star.label);
                 if txt_col + name_w < cols {
                     let k = whisper_alpha * appear;
-                    let name_rgb = lerp_rgb(bg, star.color, k * 0.92);
+                    let name_rgb = lerp_rgb(bg, s_col, k * 0.84);
                     self.canvas.put_text(
                         txt_col as isize,
                         row as isize,
@@ -1799,7 +1802,7 @@ impl KmsconStageApp {
         let bg = self.canvas.default_bg;
         let rel_t = now - self.t0;
         let breath = (0.56 + 0.44 * (rel_t * 5.2).sin()) as f32;
-        let cursor_bg = lerp_rgb(bg, self.theme.accent, breath);
+        let cursor_bg = lerp_rgb(bg, room.c_left, breath);
         let row_u = row.max(0) as usize;
 
         if self.mode == StageMode::Locked {
@@ -1832,7 +1835,7 @@ impl KmsconStageApp {
         let user_col = if self.username == "root" {
             self.theme.err_coral
         } else {
-            room.fg
+            lerp_rgb(room.fg, room.c_left, 0.25)
         };
         if !self.username.is_empty() {
             self.canvas
@@ -1889,7 +1892,7 @@ impl KmsconStageApp {
         let label_len = cur_target.label.chars().count();
         if dest_col + label_len + 3 < self.canvas.cols {
             let t_col = if cur_target.kind == SessionKind::Wayland {
-                room.vt_col
+                lerp_rgb(room.c_left, room.c_mid, 0.55)
             } else {
                 room.login_col
             };
