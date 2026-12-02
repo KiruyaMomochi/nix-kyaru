@@ -97,6 +97,7 @@ let
         "--configdir"
         (if config.kyaru.theme.enable then "/run/machine-theme/kmscon/${vtToken}" else "${baseConfigDir}")
         "--vt=${vtToken}"
+        "--silent"
         "--no-switchvt"
         "--no-reset-env"
         "--no-issue"
@@ -119,6 +120,7 @@ let
 
   tty1GreeterScript = pkgs.writeShellScript "kmscon-stage-tty1" ''
     mkdir -p /var/lib/kmscon
+    exec >/dev/null 2>&1
     exec ${mkKmsconCommand "tty1"}
   '';
 
@@ -132,6 +134,12 @@ let
       "upside-down"
     else
       "auto";
+
+  bgrtCaptureCommand = escapeShellArgs [
+    bgrtExe
+    "--capture-early"
+    "/run/bgrt-captured"
+  ];
 
   bgrtBootCommand = escapeShellArgs (
     [
@@ -389,6 +397,10 @@ in
         HandlePowerKeyLongPress = mkDefault "poweroff";
       };
 
+      # Hardware watchdogs like qcom_wdt (max_timeout = 32s) reject systemd's
+      # 10min default with EINVAL and write an error directly to /dev/console.
+      systemd.settings.Manager.RebootWatchdogSec = mkDefault "30s";
+
       systemd.services."kmsconvt@" = {
         after =
           [ "greetd.service" ]
@@ -406,11 +418,36 @@ in
     # 4. Early Boot 2-Stage Bezier BGRT Dissolve (`bgrt-dissolve.service`)
     # --------------------------------------------------------------------------
     (mkIf cfg.bgrtDissolve.enable {
+      systemd.services.bgrt-capture = {
+        description = "Capture early simpledrm firmware splash before native KMS driver takeover";
+        wantedBy = [ "sysinit.target" ];
+        before = [
+          "systemd-udev-trigger.service"
+          "systemd-modules-load.service"
+          "bgrt-dissolve.service"
+        ];
+        unitConfig = {
+          DefaultDependencies = false;
+          Conflicts = [ "shutdown.target" ];
+          ConditionPathExists = [
+            "!/sys/firmware/acpi/bgrt/image"
+            "/dev/fb0"
+          ];
+        };
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+          ExecStart = bgrtCaptureCommand;
+          SuccessExitStatus = "0 1";
+        };
+      };
+
       systemd.services.bgrt-dissolve = {
         description = "Dissolve UEFI BGRT firmware splash into kmscon-stage sleeping portrait";
         wantedBy = [ "graphical.target" ];
         after =
           [
+            "bgrt-capture.service"
             "systemd-udev-trigger.service"
             "systemd-vconsole-setup.service"
           ]
@@ -491,6 +528,7 @@ in
         "systemd.show_status=false"
         "rd.udev.log_level=3"
         "vt.global_cursor_default=0"
+        "fbcon=map:9"
       ];
     })
   ]);
