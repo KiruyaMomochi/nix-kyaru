@@ -1,8 +1,8 @@
 { config, ... }:
 {
   programs.kyaru = {
-    desktop.enable = true;
-    kde.enable = true;
+    desktop.enable = false;
+    kde.enable = false;
   };
 
   # CDP fallback proxy + headless browser now live in yozakura's profile (uid 1002).

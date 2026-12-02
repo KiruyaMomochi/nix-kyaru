@@ -45,8 +45,6 @@ in
     # Drops what has no build for this platform (Edge and Spotify on aarch64).
     home.packages = lib.filter (lib.meta.availableOn pkgs.stdenv.hostPlatform) (with pkgs; [
       font-awesome
-      # zotero 10.0.4 fails to build on nixpkgs 2026-10-07 (NixOS/nixpkgs#569006); unused for now
-      # zotero
       (microsoft-edge.override {
         commandLineArgs = chromiumArgs;
       })
@@ -57,21 +55,9 @@ in
         # into a Secret Service item (application=chrome) first, or cookies are lost.
         commandLineArgs = "--enable-features=WebUIDarkMode --force-dark-mode --disable-features=UserAgentClientHint --password-store=gnome-libsecret ${chromiumArgs}";
       })
-      # goldendict-ng
-      ddcui
-      drawio
       remmina
-      spotify
       vlc
       obsidian
-      anki
-      kuro
-
-      mattermost-desktop
-      # https://github.com/NixOS/nixpkgs/pull/157520 make element-desktop-wayland a shell wrapper
-      # which means it does not create desktop items, so we don't use that.
-      # And that what does is simply adding the environment variable
-      element-desktop
 
       # for clipboard
       wl-clipboard

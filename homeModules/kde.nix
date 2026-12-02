@@ -37,9 +37,7 @@ in
       ark
       kcolorchooser
       kate
-      krdc
       dolphin
-      yakuake
       konsole
       filelight
     ]);

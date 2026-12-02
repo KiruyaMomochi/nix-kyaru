@@ -19,7 +19,6 @@ import urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SECRET_ROOT = ROOT.parent / "nix-kyaru-secret"
-LMOD_VER_RE = r'^(  version = )"([^"]+)";'
 
 
 def detect_proxy() -> str | None:
@@ -263,11 +262,6 @@ def cmd_check(gh: GitHubClient, *, run_bfr: bool) -> int:
         up = f"v0.0.0-{dt_utc.strftime('%Y%m%d%H%M%S')}-{sha[:12]}"
         return f"UPDATE {cur_pseudo} -> {up}"
 
-    def chk_lmod():
-        cur = read_ver("packages/lmod/package.nix", LMOD_VER_RE)
-        up = gh.latest_semver_tag("TACC/Lmod").lstrip("v")
-        return f"ok ({cur})" if cur == up else f"UPDATE {cur} -> {up}"
-
     def chk_maple():
         cur = read_ver("packages/maple-mono-nf-tc/package.nix")
         tag, date = gh.latest_release("subframe7536/maple-font", include_prerelease=True)
@@ -291,7 +285,6 @@ def cmd_check(gh: GitHubClient, *, run_bfr: bool) -> int:
         ("greptimedb-grafana", chk_grafana),
         ("shadowquic", chk_shadowquic),
         ("caddy-naive", chk_caddy),
-        ("lmod", chk_lmod),
         ("maple-mono-nf-tc", chk_maple),
         ("ftfp-proxy", lambda: chk_commit_pkg("packages/ftfp-proxy/package.nix", "pccr10001/ftfp_proxy")),
         ("ddcci-plasmoid", chk_ddcci),
@@ -504,27 +497,6 @@ def update_caddy_naive(gh: GitHubClient, env: dict[str, str]) -> bool:
     return True
 
 
-def update_lmod(gh: GitHubClient, env: dict[str, str]) -> bool:
-    p = ROOT / "packages/lmod/package.nix"
-    txt = p.read_text()
-    m = re.search(LMOD_VER_RE, txt, re.MULTILINE)
-    if not m:
-        raise RuntimeError("Could not parse current lmod version")
-    cur = m.group(2)
-    target_ver = gh.latest_semver_tag("TACC/Lmod").lstrip("v")
-    if cur == target_ver:
-        print(f"lmod already at {cur}")
-        return False
-
-    sri = run_nix_prefetch(f"https://github.com/TACC/Lmod/archive/{target_ver}.tar.gz", unpack=False, env=env)
-    txt = replace_once(txt, LMOD_VER_RE, rf'\1"{target_ver}";', "lmod version")
-    txt = replace_once(txt, r'hash = "sha256-[^"]+";', f'hash = "{sri}";', "lmod src.hash")
-    p.write_text(txt)
-    subprocess.run(["nix", "build", ".#lmod", "--no-link"], cwd=ROOT, env=env, check=True)
-    print(f"Updated lmod: {cur} -> {target_ver}")
-    return True
-
-
 def update_greptimedb_grafana(gh: GitHubClient, env: dict[str, str]) -> bool:
     p = ROOT / "packages/greptimedb-grafana-datasource/package.nix"
     txt = p.read_text()
@@ -569,7 +541,6 @@ def update_greptimedb_grafana(gh: GitHubClient, env: dict[str, str]) -> bool:
 UPDATERS = {
     "caddy-naive": update_caddy_naive,
     "shadowquic": update_shadowquic,
-    "lmod": update_lmod,
     "greptimedb-grafana-datasource": update_greptimedb_grafana,
     "greptimedb-bin": update_greptimedb_bin,
     "greptimedb": update_greptimedb,
@@ -603,7 +574,7 @@ def main() -> int:
 
     targets = args.targets
     if "all" in targets:
-        targets = ["caddy-naive", "shadowquic", "lmod", "greptimedb-grafana-datasource"]
+        targets = ["caddy-naive", "shadowquic", "greptimedb-grafana-datasource"]
         if args.include_heavy or (os.cpu_count() or 1) >= 32:
             targets.append("greptimedb")
         else:

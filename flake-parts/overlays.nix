@@ -73,6 +73,10 @@ in
         };
         # nixpkgs-unstable still ships 0.41.1; bump to 0.45.0+ for Firefox WebDriver BiDi & attach.
         agent-browser = final.kyaru.agent-browser;
+      } // prev.lib.optionalAttrs prev.stdenv.hostPlatform.isAarch64 {
+        # Hydra on nixpkgs-unstable frequently lags aarch64 source builds of Electron;
+        # use upstream's prebuilt arm64 release so desktop apps never compile Chromium locally.
+        electron = prev.electron-bin;
       }
     );
   };
