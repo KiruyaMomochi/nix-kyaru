@@ -385,12 +385,19 @@ in
       services.logind.settings.Login = {
         NAutoVTs = cfg.vtCount;
         ReserveVT = cfg.vtCount;
+        HandlePowerKey = mkDefault "suspend";
+        HandlePowerKeyLongPress = mkDefault "poweroff";
       };
 
-      systemd.services."kmsconvt@".serviceConfig.ExecStart = mkForce [
-        ""
-        (mkKmsconCommand "%I")
-      ];
+      systemd.services."kmsconvt@" = {
+        after =
+          [ "greetd.service" ]
+          ++ optional cfg.bgrtDissolve.enable "bgrt-dissolve.service";
+        serviceConfig.ExecStart = mkForce [
+          ""
+          (mkKmsconCommand "%I")
+        ];
+      };
 
       systemd.targets.getty.wants = map (vt: "kmsconvt@${vt}.service") extraVts;
     }
@@ -442,8 +449,6 @@ in
         after = [
           "display-manager.service"
           "greetd.service"
-          "multi-user.target"
-          "getty.target"
         ] ++ map (vt: "kmsconvt@${vt}.service") extraVts;
         before = [
           "systemd-poweroff.service"
@@ -458,7 +463,7 @@ in
         serviceConfig = {
           Type = "oneshot";
           ExecStart = bgrtShutdownCommand;
-          TimeoutStartSec = "4s";
+          TimeoutStartSec = "25s";
         };
       };
     })
@@ -480,9 +485,9 @@ in
     (mkIf cfg.quietBoot {
       systemd.services.greetd.serviceConfig.Type = mkForce "simple";
 
+      boot.consoleLogLevel = mkDefault 0;
       boot.kernelParams = [
         "quiet"
-        "loglevel=3"
         "systemd.show_status=false"
         "rd.udev.log_level=3"
         "vt.global_cursor_default=0"
