@@ -11,9 +11,10 @@ mod tests {
     use crate::common::{compute_kmscon_geom, lerp_rgb, parse_kmscon_conf, Rgb};
     use crate::dissolve::{
         blit_to_drm_fb, build_boot_particles, build_dest_dots, build_shutdown_particles,
-        load_bmp_from_bytes, map_touch_to_logical, pack_xrgb, render_boot_frame,
-        render_shutdown_frame, render_shutdown_wait_frame, resolve_bgrt_logical_offsets, run_cli,
-        BmpImage, PanelOrient, ShutdownWaitVisual,
+        extract_fb_logo, load_bmp_from_bytes, load_captured_splash, map_touch_to_logical,
+        pack_xrgb, render_boot_frame, render_shutdown_frame, render_shutdown_wait_frame,
+        resolve_bgrt_logical_offsets, run_cli, save_captured_splash, BmpImage, PanelOrient,
+        ShutdownWaitVisual,
     };
     use crate::greetd::{load_wayland_desktop_session, GreetdClient};
     use crate::pam::{drain_pam_envlist, finalize_child_env, prepare_pam_env_vars};
@@ -528,6 +529,11 @@ mod tests {
         let target = load_wayland_desktop_session(&desktop, Some("hyprland"), None).unwrap();
         assert!(target.env.contains(&"XDG_SESSION_TYPE=wayland".to_string()));
         assert!(target.env.contains(&"XDG_CURRENT_DESKTOP=Hyprland".to_string()));
+        assert_eq!(target.cmd.first().map(|s| s.as_str()), Some("/bin/sh"));
+        assert!(
+            target.cmd.iter().any(|s| s.contains("systemd-cat -t wayland-session")),
+            "Wayland session must redirect stdout/stderr via systemd-cat/dev-null"
+        );
         assert_eq!(target.cmd.last().map(|s| s.as_str()), Some("hyprland.desktop"));
 
         let sock_path = tmp.path().join("greetd.sock");
@@ -1086,13 +1092,12 @@ wlan0\t005CA8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0
     }
 
     #[test]
-    fn test_top_right_hostname_power_strip_pure_sky_and_actions() {
+    fn test_vertical_wind_chime_power_menu_and_forgiving_touchpad_hitbox() {
         use crate::stage::{InputEvent, KeyKind, PointerAction};
 
-        let tmp = TempDir::new("power_menu");
+        let tmp = TempDir::new("wind_chime");
         let theme_dir = tmp.path().join("machine-theme");
         write_dummy_theme_and_poses(&theme_dir);
-        // Remove hostName from current.json so StageConfig host_name "sarendia" is used
         let mut cur: Value =
             serde_json::from_slice(&fs::read(theme_dir.join("current.json")).unwrap()).unwrap();
         cur.as_object_mut().unwrap().remove("hostName");
@@ -1101,7 +1106,7 @@ wlan0\t005CA8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0
         let mut app = KmsconStageApp::new_with_bgrt_pid(
             "tty1",
             StageConfig {
-                host_name: Some("sarendia".to_string()),
+                host_name: Some("lucent-academy".to_string()),
                 user: Some("kyaru".to_string()),
                 ..Default::default()
             },
@@ -1115,55 +1120,64 @@ wlan0\t005CA8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0
         app.boot_finished = true;
         let t = app.t0 + 5.0;
 
-        // 1) Closed by default: pure night sky, zero extra icons/dots/triangles or power labels
+        // 1) Closed by default: pure night sky, zero chime icons
         let closed_frame = String::from_utf8(app.render_frame(Some(t))).unwrap();
-        assert!(closed_frame.contains("sarendia"));
-        assert!(!closed_frame.contains("sleep"));
-        assert!(!closed_frame.contains("reboot"));
-        assert!(!closed_frame.contains("poweroff"));
-        assert!(!closed_frame.contains('▾') && !closed_frame.contains('·'));
+        assert!(closed_frame.contains("lucent-academy"));
+        assert!(!closed_frame.contains('\u{23fe}'));
+        assert!(!closed_frame.contains('\u{21bb}'));
+        assert!(!closed_frame.contains('\u{23fb}'));
 
-        // 2) Tapping hostname in top-right opens inline strip without summoning soft keyboard
-        let host_col = app.canvas.cols - 5;
+        // 2) Forgiving touchpad click at `row == 1` under `<hostname>` opens wind-chime even while password is non-empty!
+        app.password = "secret".to_string();
+        let host_col = app.canvas.cols - 3;
         app.handle_event(&InputEvent::Pointer {
             action: PointerAction::Press,
             button: 0,
             col: host_col,
-            row: 0,
+            row: 1,
         });
         assert!(app.power_menu_open);
         assert!(!app.touch_kbd_open);
-        let open_frame = String::from_utf8(app.render_frame(Some(t))).unwrap();
-        assert!(open_frame.contains("sleep"));
-        assert!(open_frame.contains("reboot"));
-        assert!(open_frame.contains("poweroff"));
-        assert!(!open_frame.contains("kbd=on"));
 
-        // 3) Clicking outside dismisses cleanly without summoning soft keyboard
+        let open_frame = String::from_utf8(app.render_frame(Some(t))).unwrap();
+        assert!(open_frame.contains('\u{2802}'));
+        assert!(open_frame.contains('\u{23fe}'));
+        assert!(open_frame.contains('\u{21bb}'));
+        assert!(open_frame.contains('\u{23fb}'));
+        assert!(!open_frame.contains("kbd=on"));
+        app.password.clear();
+
+        // 3) Clicking `row == 1` right below `<hostname>` again dismisses wind-chime cleanly without accidentally triggering `Sleep`!
         app.handle_event(&InputEvent::Pointer {
             action: PointerAction::Press,
             button: 0,
-            col: 20,
-            row: 12,
+            col: host_col,
+            row: 1,
         });
         assert!(!app.power_menu_open);
-        assert!(!app.touch_kbd_open);
+        assert_eq!(app.last_power_action, None);
 
-        // 4) F12 (`\x1b[24~`) opens strip, Right moves focus to `reboot`, Escape dismisses
-        let (f12_evs, _) = parse_ansi_input("\x1b[24~");
-        assert_eq!(f12_evs, vec![InputEvent::Key(KeyKind::F12)]);
-        for ev in &f12_evs {
+        // 4) F12 (`\x1b[24~`) + Down/Up (`\x1b[B`/`\x1b[A`) navigation + Escape
+        let (seq, _) = parse_ansi_input("\x1b[24~\x1b[B\x1b[B\x1b[A");
+        assert_eq!(
+            seq,
+            vec![
+                InputEvent::Key(KeyKind::F12),
+                InputEvent::Key(KeyKind::Down),
+                InputEvent::Key(KeyKind::Down),
+                InputEvent::Key(KeyKind::Up),
+            ]
+        );
+        for ev in &seq {
             app.handle_event(ev);
         }
         assert!(app.power_menu_open);
-        assert_eq!(app.power_menu_idx, 0);
+        assert_eq!(app.power_menu_idx, 1); // Reboot
 
-        app.handle_event(&InputEvent::Key(KeyKind::Right));
-        assert_eq!(app.power_menu_idx, 1);
         app.handle_event(&InputEvent::Key(KeyKind::Escape));
         assert!(!app.power_menu_open);
 
-        // 5) F12 + Enter executes `sleep` -> closes menu, enters Locked ("closed") posture
+        // 5) F12 + Enter executes `Sleep` -> enters Locked ("closed") posture
         app.handle_event(&InputEvent::Key(KeyKind::F12));
         app.handle_event(&InputEvent::Key(KeyKind::Enter));
         assert!(!app.power_menu_open);
@@ -1171,11 +1185,22 @@ wlan0\t005CA8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0
         assert_eq!(app.mode, StageMode::Locked);
         assert_eq!(app.pick_pose_and_offset(t).0, "closed");
 
-        // 6) Tapping hostname + F12 + Tab + Tab + Enter executes `poweroff` -> smooth closed eyes
-        app.handle_event(&InputEvent::Key(KeyKind::F12));
-        app.handle_event(&InputEvent::Key(KeyKind::Tab));
-        app.handle_event(&InputEvent::Key(KeyKind::Tab));
-        app.handle_event(&InputEvent::Key(KeyKind::Enter));
+        // 6) Generous 2-row icon hitbox: open from Locked at row 1, then click row 6 (`PowerOff` slot `5..=7`)
+        app.handle_event(&InputEvent::Pointer {
+            action: PointerAction::Press,
+            button: 0,
+            col: app.canvas.cols - 4,
+            row: 1,
+        });
+        assert!(app.power_menu_open);
+        let _ = app.render_frame(Some(t)); // populate chime hitboxes
+        app.handle_event(&InputEvent::Pointer {
+            action: PointerAction::Press,
+            button: 0,
+            col: app.canvas.cols - 5,
+            row: 6,
+        });
+        assert!(!app.power_menu_open);
         assert_eq!(app.last_power_action, Some(PowerAction::PowerOff));
         assert_eq!(app.mode, StageMode::PoweringDown);
         assert_eq!(app.pick_pose_and_offset(t).0, "closed");
@@ -1299,5 +1324,121 @@ wlan0\t005CA8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0
             12.6,
         );
         assert_ne!(exhale_cv, angry_cv);
+    }
+
+    #[test]
+    fn test_fbdev_early_splash_capture_roundtrip_and_tiled_blit_equivalence() {
+        let tmp = TempDir::new("fb_capture_and_tile");
+        let theme_dir = tmp.path().join("machine-theme");
+        write_dummy_theme_and_poses(&theme_dir);
+
+        // 1) Simulate a 32bpp XRGB8888 simpledrm `/dev/fb0` (320x200) holding a 48x28 ASUS splash at (136, 62)
+        let fb_w = 320u32;
+        let fb_h = 200u32;
+        let fb_stride = (fb_w as usize) * 4 + 16;
+        let mut raw_fb = vec![0u8; fb_stride * fb_h as usize];
+        for ly in 0..28u32 {
+            for lx in 0..48u32 {
+                let r = (80 + lx * 3) as u8;
+                let g = (110 + ly * 4) as u8;
+                let b = 225u8;
+                let px = pack_xrgb(r, g, b).to_le_bytes();
+                let off = (62 + ly as usize) * fb_stride + (136 + lx as usize) * 4;
+                raw_fb[off..off + 4].copy_from_slice(&px);
+            }
+        }
+
+        let (cropped, xoff, yoff) =
+            extract_fb_logo(&raw_fb, fb_w, fb_h, fb_stride, 32, 16, 8, 8, 8, 0, 8)
+                .expect("Should extract centered 48x28 logo");
+        assert_eq!((cropped.width, cropped.height), (48, 28));
+        assert_eq!((xoff, yoff), (136, 62));
+
+        let prefix = tmp.path().join("bgrt-captured");
+        save_captured_splash(&prefix, &cropped, xoff, yoff).unwrap();
+        let (loaded, lx, ly, st) = load_captured_splash(&prefix).unwrap();
+        assert_eq!((lx, ly, st), (136, 62, 1));
+        assert_eq!(loaded.width, 48);
+        assert_eq!(loaded.height, 28);
+        assert_eq!(loaded.pixels, cropped.pixels);
+
+        // Full-screen non-black pattern (>50% screen area) MUST be rejected!
+        let noisy_fb = vec![120u8; fb_stride * fb_h as usize];
+        assert!(extract_fb_logo(&noisy_fb, fb_w, fb_h, fb_stride, 32, 16, 8, 8, 8, 0, 8).is_none());
+
+        // Verify `bgrt-dissolve` automatically picks up `--captured-prefix` when `/sys/firmware/acpi/bgrt` is absent
+        let ppm_dir = tmp.path().join("captured_ppm");
+        let missing_bgrt = tmp.path().join("no_acpi_bgrt");
+        let rc = run_cli(&[
+            "bgrt-dissolve".to_string(),
+            "--sysfs-bgrt".to_string(),
+            missing_bgrt.to_string_lossy().into_owned(),
+            "--captured-prefix".to_string(),
+            prefix.to_string_lossy().into_owned(),
+            "--theme-dir".to_string(),
+            theme_dir.to_string_lossy().into_owned(),
+            "--dump-ppm-dir".to_string(),
+            ppm_dir.to_string_lossy().into_owned(),
+            "--dump-frames".to_string(),
+            "3".to_string(),
+            "--width".to_string(),
+            "320".to_string(),
+            "--height".to_string(),
+            "200".to_string(),
+        ]);
+        assert_eq!(rc, 0);
+        let f0_bytes = fs::read(ppm_dir.join("frame_00.ppm")).unwrap();
+        let hdr_end = f0_bytes
+            .windows(5)
+            .position(|w| w == b"\n255\n")
+            .unwrap()
+            + 5;
+        let rgb_body = &f0_bytes[hdr_end..];
+        // Pixel `(136, 62)` must match top-left of captured logo `(80, 110, 225)`!
+        let p_idx = (62 * 320 + 136) * 3;
+        assert_eq!(&rgb_body[p_idx..p_idx + 3], &[80, 110, 225]);
+
+        // 2) Verify 32x32 tiled `blit_to_drm_fb` is 100% bit-exact against scalar reference on odd non-multiple dimensions!
+        let pw = 173u32;
+        let ph = 269u32;
+        let dst_stride = (pw as usize) * 4 + 28; // non-trivial padded pitch!
+        for orient in [
+            PanelOrient::Normal,
+            PanelOrient::UpsideDown,
+            PanelOrient::Right,
+            PanelOrient::Left,
+        ] {
+            let (lw, lh) = if orient.is_rotated_90() {
+                (ph, pw)
+            } else {
+                (pw, ph)
+            };
+            let canvas: Vec<u32> = (0..(lw * lh))
+                .map(|i| i.wrapping_mul(0x9e37_79b9) ^ 0x00a5_5a3c)
+                .collect();
+
+            let mut actual = vec![0xcd_u8; dst_stride * ph as usize];
+            blit_to_drm_fb(&mut actual, dst_stride, pw, ph, &canvas, lw, lh, orient);
+
+            let mut expected = vec![0xcd_u8; dst_stride * ph as usize];
+            let pw_u = pw as usize;
+            let ph_u = ph as usize;
+            let lw_u = lw as usize;
+            for py in 0..ph_u {
+                for px in 0..pw_u {
+                    let val = match orient {
+                        PanelOrient::Normal | PanelOrient::Auto => canvas[py * lw_u + px],
+                        PanelOrient::UpsideDown => {
+                            canvas[(ph_u - 1 - py) * lw_u + (pw_u - 1 - px)]
+                        }
+                        PanelOrient::Right => canvas[(pw_u - 1 - px) * lw_u + py],
+                        PanelOrient::Left => canvas[px * lw_u + (ph_u - 1 - py)],
+                    };
+                    let off = py * dst_stride + px * 4;
+                    expected[off..off + 4].copy_from_slice(&val.to_ne_bytes());
+                }
+            }
+            assert_eq!(actual, expected, "Tiled blit mismatch for {orient:?}");
+        }
     }
 }

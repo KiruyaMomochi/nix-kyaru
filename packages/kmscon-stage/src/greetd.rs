@@ -102,6 +102,19 @@ pub fn tokenize_desktop_exec(exec_value: &str) -> Vec<String> {
     cleaned
 }
 
+pub fn wrap_wayland_quiet_cmd(raw_cmd: Vec<String>) -> Vec<String> {
+    let mut wrapped = Vec::with_capacity(4 + raw_cmd.len());
+    wrapped.push("/bin/sh".to_string());
+    wrapped.push("-c".to_string());
+    wrapped.push(
+        "if [ -x /run/current-system/sw/bin/systemd-cat ]; then exec /run/current-system/sw/bin/systemd-cat -t wayland-session -- \"$@\"; else exec \"$@\" >/dev/null 2>&1; fi"
+            .to_string(),
+    );
+    wrapped.push("sh".to_string());
+    wrapped.extend(raw_cmd);
+    wrapped
+}
+
 pub fn load_wayland_desktop_session(
     desktop_file: &Path,
     key: Option<&str>,
@@ -150,10 +163,11 @@ pub fn load_wayland_desktop_session(
         return Err(format!("Missing Exec= in {}", desktop_file.display()));
     }
 
-    let cmd = tokenize_desktop_exec(&raw_exec);
-    if cmd.is_empty() {
+    let raw_cmd = tokenize_desktop_exec(&raw_exec);
+    if raw_cmd.is_empty() {
         return Err(format!("Empty tokenized Exec= in {}", desktop_file.display()));
     }
+    let cmd = wrap_wayland_quiet_cmd(raw_cmd);
 
     let desktop_names: String = raw_desktop_names
         .trim_matches(';')

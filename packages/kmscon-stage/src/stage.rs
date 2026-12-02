@@ -398,6 +398,8 @@ pub enum KeyKind {
     Tab,
     Clear,
     Escape,
+    Up,
+    Down,
     Left,
     Right,
     F12,
@@ -509,6 +511,16 @@ pub fn parse_ansi_input(buf: &str) -> (Vec<InputEvent>, String) {
                 }
                 let b2 = rem.as_bytes()[2];
                 match b2 {
+                    b'A' => {
+                        events.push(InputEvent::Key(KeyKind::Up));
+                        i += 3;
+                        continue;
+                    }
+                    b'B' => {
+                        events.push(InputEvent::Key(KeyKind::Down));
+                        i += 3;
+                        continue;
+                    }
                     b'D' => {
                         events.push(InputEvent::Key(KeyKind::Left));
                         i += 3;
@@ -681,7 +693,7 @@ pub struct KmsconStageApp {
     pub canvas: CellCanvas,
     vt_pill_hitboxes: Vec<(usize, usize, usize)>,
     hostname_hitbox: Option<(usize, usize)>,
-    power_item_hitboxes: Vec<(PowerAction, usize, usize)>,
+    power_item_hitboxes: Vec<(PowerAction, usize, usize, usize, usize)>,
     pub power_menu_open: bool,
     pub power_menu_idx: usize,
     pub last_power_action: Option<PowerAction>,
@@ -1288,6 +1300,8 @@ impl KmsconStageApp {
             self.draw_boot_river(&room, rel_t, river_fade as f32);
         }
 
+        self.draw_wind_chime_menu(&room, bg);
+
         if self.mode != StageMode::PoweringDown {
             let login_row =
                 (self.canvas.rows.saturating_sub(3)).min(16.max(2 + self.pose_rows - 2));
@@ -1321,7 +1335,6 @@ impl KmsconStageApp {
 
     fn draw_top_bar(&mut self, room: &RoomPalette, bg: Rgb, rel_t: f64) {
         self.vt_pill_hitboxes.clear();
-        self.power_item_hitboxes.clear();
         let vt_locked = self.is_vt_locked();
         let inactive_vt_fg = if vt_locked {
             lerp_rgb(bg, room.dim_col, 0.22)
@@ -1358,40 +1371,10 @@ impl KmsconStageApp {
         };
         self.canvas
             .put_text(host_col as isize, 0, &self.hostname, host_fg, None, false);
-        self.hostname_hitbox = Some((
-            host_col.saturating_sub(1),
-            (host_col + host_w).min(cols.saturating_sub(1)),
-        ));
+        self.hostname_hitbox = Some((host_col.saturating_sub(2), cols.saturating_sub(1)));
 
         let mut right_anchor = host_col;
         let min_left_bound = 2 + self.vt_count * 3;
-
-        if self.power_menu_open {
-            // Minimal inline power strip: `sleep  reboot  poweroff  <hostname>`
-            let gap = if host_col > min_left_bound + 26 { 2usize } else { 1usize };
-            let total_w: usize = PowerAction::ALL
-                .iter()
-                .map(|a| a.label().len() + gap)
-                .sum();
-            if right_anchor > min_left_bound + total_w {
-                let mut cur_c = right_anchor - total_w;
-                right_anchor = cur_c;
-                for (idx, &act) in PowerAction::ALL.iter().enumerate() {
-                    let lbl = act.label();
-                    let focused = idx == self.power_menu_idx;
-                    let fg = if focused {
-                        self.theme.accent
-                    } else {
-                        room.dim_col
-                    };
-                    self.canvas
-                        .put_text(cur_c as isize, 0, lbl, fg, None, focused);
-                    let end_c = cur_c + lbl.len().saturating_sub(1);
-                    self.power_item_hitboxes.push((act, cur_c, end_c));
-                    cur_c += lbl.len() + gap;
-                }
-            }
-        }
 
         let show_timer = !self.boot_finished || (rel_t - self.boot_finish_elapsed < 4.0);
         if show_timer {
@@ -1433,6 +1416,58 @@ impl KmsconStageApp {
                     }
                 }
             }
+        }
+    }
+
+    fn draw_wind_chime_menu(&mut self, room: &RoomPalette, bg: Rgb) {
+        self.power_item_hitboxes.clear();
+        if !self.power_menu_open || self.canvas.cols < 28 || self.canvas.rows < 8 {
+            return;
+        }
+
+        let cols = self.canvas.cols;
+        let chime_col = cols.saturating_sub(3);
+        let thread_fg = lerp_rgb(bg, room.dim_col, 0.45);
+        let unfocused_fg = lerp_rgb(room.dim_col, room.fg, 0.30);
+
+        // Keep a narrow 3-column breathing corridor around the hanging wind-chime free of sky dots
+        for r in 1..=6usize {
+            for c in chime_col.saturating_sub(1)..cols {
+                self.canvas.put_char(c as isize, r as isize, ' ', bg, None, false);
+            }
+        }
+
+        // Faint Braille chime threads (`⠂`, U+2802) at rows 1, 3, 5
+        for &r in &[1isize, 3, 5] {
+            self.canvas
+                .put_char(chime_col as isize, r, '\u{2802}', thread_fg, None, false);
+        }
+
+        let hit_c0 = chime_col.saturating_sub(3);
+        let hit_c1 = cols.saturating_sub(1);
+        let max_r = self.canvas.rows.saturating_sub(1);
+        let slots: [(usize, PowerAction, usize, usize, usize); 3] = [
+            (0, PowerAction::Sleep, 2, 2, 2),
+            (1, PowerAction::Reboot, 4, 3, 4),
+            (2, PowerAction::PowerOff, 6, 5, 7.min(max_r)),
+        ];
+
+        for &(idx, act, draw_row, r0, r1) in &slots {
+            let focused = idx == self.power_menu_idx;
+            let fg = if focused {
+                self.theme.accent
+            } else {
+                unfocused_fg
+            };
+            self.canvas.put_char(
+                chime_col as isize,
+                draw_row as isize,
+                act.icon(),
+                fg,
+                None,
+                focused,
+            );
+            self.power_item_hitboxes.push((act, r0, r1, hit_c0, hit_c1));
         }
     }
 
@@ -2157,11 +2192,11 @@ impl KmsconStageApp {
                         KeyKind::Escape => {
                             self.power_menu_open = false;
                         }
-                        KeyKind::Left => {
+                        KeyKind::Up | KeyKind::Left => {
                             let n = PowerAction::ALL.len();
                             self.power_menu_idx = (self.power_menu_idx + n - 1) % n;
                         }
-                        KeyKind::Right | KeyKind::Tab => {
+                        KeyKind::Down | KeyKind::Right | KeyKind::Tab => {
                             let n = PowerAction::ALL.len();
                             self.power_menu_idx = (self.power_menu_idx + 1) % n;
                         }
@@ -2191,35 +2226,31 @@ impl KmsconStageApp {
                 let col = *col;
                 let row = *row;
 
-                // While inline power menu is open:
-                // - Tapping an action executes it immediately
-                // - Tapping hostname or anywhere outside dismisses the strip cleanly
+                let host_c0 = self
+                    .hostname_hitbox
+                    .map(|(c0, _)| c0)
+                    .unwrap_or_else(|| {
+                        let hw = str_display_width(&self.hostname);
+                        self.canvas.cols.saturating_sub(2 + hw).max(24).saturating_sub(2)
+                    });
+
+                // While vertical wind-chime menu is open:
+                // - Tapping any wind-chime icon slot executes it immediately
+                // - Tapping `<hostname>` again or anywhere outside dismisses cleanly
                 if self.power_menu_open {
-                    if row == 0 {
-                        for &(act, c0, c1) in &self.power_item_hitboxes {
-                            if col >= c0.saturating_sub(1) && col <= c1 + 1 {
-                                self.execute_power_action(act);
-                                return false;
-                            }
+                    for &(act, r0, r1, c0, c1) in &self.power_item_hitboxes {
+                        if (r0..=r1).contains(&row) && (c0..=c1).contains(&col) {
+                            self.execute_power_action(act);
+                            return false;
                         }
                     }
                     self.power_menu_open = false;
                     return false;
                 }
 
-                // Tapping hostname in top-right corner toggles inline power strip without opening soft keyboard
-                let host_c0 = self
-                    .hostname_hitbox
-                    .map(|(c0, _)| c0)
-                    .unwrap_or_else(|| {
-                        let hw = str_display_width(&self.hostname);
-                        self.canvas.cols.saturating_sub(2 + hw).max(24).saturating_sub(1)
-                    });
-                let host_c1 = self
-                    .hostname_hitbox
-                    .map(|(_, c1)| c1)
-                    .unwrap_or_else(|| self.canvas.cols.saturating_sub(1));
-                if row == 0 && (host_c0..=host_c1).contains(&col) {
+                // Forgiving `<hostname>` touchpad/touch hitbox (`row <= 1 && col >= host_c0`):
+                // works anytime in Login or Locked even when password/username is non-empty!
+                if row <= 1 && col >= host_c0 {
                     if self.mode == StageMode::Locked {
                         self.mode = StageMode::Login;
                     }
@@ -2351,7 +2382,12 @@ impl KmsconStageApp {
                 }
                 false
             }
-            KeyKind::Escape | KeyKind::Left | KeyKind::Right | KeyKind::F12 => false,
+            KeyKind::Escape
+            | KeyKind::Up
+            | KeyKind::Down
+            | KeyKind::Left
+            | KeyKind::Right
+            | KeyKind::F12 => false,
         }
     }
 

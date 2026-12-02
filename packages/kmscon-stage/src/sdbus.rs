@@ -776,6 +776,14 @@ impl PowerAction {
         }
     }
 
+    pub fn icon(self) -> char {
+        match self {
+            Self::Sleep => '\u{23fe}',    // ⏾ IEC Power Sleep
+            Self::Reboot => '\u{21bb}',   // ↻ Clockwise Open Circle Arrow
+            Self::PowerOff => '\u{23fb}', // ⏻ IEC Power
+        }
+    }
+
     pub fn login1_method(self) -> &'static CStr {
         match self {
             Self::Sleep => c"Suspend",

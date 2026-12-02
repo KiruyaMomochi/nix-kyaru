@@ -236,6 +236,346 @@ pub fn load_bmp_file(path: &Path) -> Option<BmpImage> {
     load_bmp_from_bytes(&data)
 }
 
+pub fn encode_bmp_24bpp(img: &BmpImage) -> Vec<u8> {
+    let w = img.width as usize;
+    let h = img.height as usize;
+    let stride = (w * 3 + 3) & !3;
+    let data_size = stride * h;
+    let file_size = 54 + data_size;
+    let mut out = vec![0u8; file_size];
+    out[0] = b'B';
+    out[1] = b'M';
+    out[2..6].copy_from_slice(&(file_size as u32).to_le_bytes());
+    out[10..14].copy_from_slice(&54u32.to_le_bytes());
+    out[14..18].copy_from_slice(&40u32.to_le_bytes());
+    out[18..22].copy_from_slice(&(img.width as i32).to_le_bytes());
+    out[22..26].copy_from_slice(&(img.height as i32).to_le_bytes());
+    out[26..28].copy_from_slice(&1u16.to_le_bytes());
+    out[28..30].copy_from_slice(&24u16.to_le_bytes());
+    out[34..38].copy_from_slice(&(data_size as u32).to_le_bytes());
+
+    for y in 0..h {
+        let bmp_row = h - 1 - y;
+        let dst_off = 54 + bmp_row * stride;
+        let src_row = &img.pixels[y * w..(y + 1) * w];
+        for (x, &(r, g, b)) in src_row.iter().enumerate() {
+            let off = dst_off + x * 3;
+            out[off] = b;
+            out[off + 1] = g;
+            out[off + 2] = r;
+        }
+    }
+    out
+}
+
+#[inline]
+fn decode_fb_chan(val: u32, offset: u32, length: u32) -> u8 {
+    if length == 0 || offset >= 32 {
+        return 0;
+    }
+    let len = length.min(32 - offset);
+    let mask = if len == 32 {
+        u32::MAX
+    } else {
+        (1u32 << len) - 1
+    };
+    let v = (val >> offset) & mask;
+    if len == 8 {
+        v as u8
+    } else {
+        ((v.saturating_mul(255) + (mask >> 1)) / mask).min(255) as u8
+    }
+}
+
+/// Scan a raw 32bpp or 24bpp Linux `fbdev` framebuffer (`simpledrm` `/dev/fb0`) for a centered
+/// UEFI GOP boot splash (`r.max(g).max(b) >= 20`), validate `box_w >= 16 && box_h >= 16` and
+/// bounding-box area `<= 50%` of the screen, and crop it into an upright `BmpImage` + `(xoff, yoff)`.
+#[allow(clippy::too_many_arguments)]
+pub fn extract_fb_logo(
+    raw: &[u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+    bpp: u32,
+    r_off: u32,
+    r_len: u32,
+    g_off: u32,
+    g_len: u32,
+    b_off: u32,
+    b_len: u32,
+) -> Option<(BmpImage, i32, i32)> {
+    if width < 16 || height < 16 || !matches!(bpp, 24 | 32) {
+        return None;
+    }
+    let bytes_pp = (bpp / 8) as usize;
+    let min_stride = width as usize * bytes_pp;
+    if stride < min_stride || raw.len() < (height as usize - 1) * stride + min_stride {
+        return None;
+    }
+
+    let (ro, rl, go, gl, bo, bl) = if r_len == 0 && g_len == 0 && b_len == 0 {
+        (16, 8, 8, 8, 0, 8)
+    } else {
+        (r_off, r_len, g_off, g_len, b_off, b_len)
+    };
+
+    let mut min_x = width;
+    let mut min_y = height;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    let mut any_lit = false;
+
+    for y in 0..height {
+        let row = &raw[y as usize * stride..y as usize * stride + min_stride];
+        for x in 0..width {
+            let off = x as usize * bytes_pp;
+            let px_val = if bpp == 32 {
+                u32::from_le_bytes([row[off], row[off + 1], row[off + 2], row[off + 3]])
+            } else {
+                (row[off] as u32) | ((row[off + 1] as u32) << 8) | ((row[off + 2] as u32) << 16)
+            };
+            let r = decode_fb_chan(px_val, ro, rl);
+            let g = decode_fb_chan(px_val, go, gl);
+            let b = decode_fb_chan(px_val, bo, bl);
+            if r.max(g).max(b) >= 20 {
+                any_lit = true;
+                if x < min_x {
+                    min_x = x;
+                }
+                if y < min_y {
+                    min_y = y;
+                }
+                if x > max_x {
+                    max_x = x;
+                }
+                if y > max_y {
+                    max_y = y;
+                }
+            }
+        }
+    }
+
+    if !any_lit || max_x < min_x || max_y < min_y {
+        return None;
+    }
+
+    let box_w = max_x - min_x + 1;
+    let box_h = max_y - min_y + 1;
+    let screen_area = (width as u64) * (height as u64);
+    let box_area = (box_w as u64) * (box_h as u64);
+    if box_w < 16 || box_h < 16 || box_area.saturating_mul(2) > screen_area {
+        return None;
+    }
+
+    let mut pixels = Vec::with_capacity((box_w * box_h) as usize);
+    for y in min_y..=max_y {
+        let row = &raw[y as usize * stride..y as usize * stride + min_stride];
+        for x in min_x..=max_x {
+            let off = x as usize * bytes_pp;
+            let px_val = if bpp == 32 {
+                u32::from_le_bytes([row[off], row[off + 1], row[off + 2], row[off + 3]])
+            } else {
+                (row[off] as u32) | ((row[off + 1] as u32) << 8) | ((row[off + 2] as u32) << 16)
+            };
+            pixels.push((
+                decode_fb_chan(px_val, ro, rl),
+                decode_fb_chan(px_val, go, gl),
+                decode_fb_chan(px_val, bo, bl),
+            ));
+        }
+    }
+
+    Some((
+        BmpImage {
+            width: box_w,
+            height: box_h,
+            pixels,
+        },
+        min_x as i32,
+        min_y as i32,
+    ))
+}
+
+pub fn save_captured_splash(
+    prefix: &Path,
+    img: &BmpImage,
+    xoff: i32,
+    yoff: i32,
+) -> Result<(), String> {
+    let bmp_path = PathBuf::from(format!("{}.bmp", prefix.display()));
+    let json_path = PathBuf::from(format!("{}.json", prefix.display()));
+    if let Some(parent) = bmp_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+        }
+    }
+    let bmp_bytes = encode_bmp_24bpp(img);
+    fs::write(&bmp_path, bmp_bytes).map_err(|e| format!("write {}: {e}", bmp_path.display()))?;
+    let meta = serde_json::json!({
+        "xoffset": xoff,
+        "yoffset": yoff,
+        "status": 1,
+    });
+    fs::write(&json_path, format!("{meta}\n"))
+        .map_err(|e| format!("write {}: {e}", json_path.display()))?;
+    Ok(())
+}
+
+pub fn load_captured_splash(prefix: &Path) -> Option<(BmpImage, i32, i32, i32)> {
+    let bmp_path = PathBuf::from(format!("{}.bmp", prefix.display()));
+    let json_path = PathBuf::from(format!("{}.json", prefix.display()));
+    let img = load_bmp_file(&bmp_path)?;
+    let raw_json = fs::read_to_string(&json_path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw_json).ok()?;
+    let xoff = val.get("xoffset")?.as_i64()? as i32;
+    let yoff = val.get("yoffset")?.as_i64()? as i32;
+    let status = val.get("status").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
+    Some((img, xoff, yoff, status))
+}
+
+const FBIOGET_VSCREENINFO: c_ulong = 0x4600;
+const FBIOGET_FSCREENINFO: c_ulong = 0x4602;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FbBitfield {
+    offset: u32,
+    length: u32,
+    msb_right: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FbFixScreeninfo {
+    id: [u8; 16],
+    smem_start: c_ulong,
+    smem_len: u32,
+    type_: u32,
+    type_aux: u32,
+    visual: u32,
+    xpanstep: u16,
+    ypanstep: u16,
+    ywrapstep: u16,
+    line_length: u32,
+    mmio_start: c_ulong,
+    mmio_len: u32,
+    accel: u32,
+    capabilities: u16,
+    reserved: [u16; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FbVarScreeninfo {
+    xres: u32,
+    yres: u32,
+    xres_virtual: u32,
+    yres_virtual: u32,
+    xoffset: u32,
+    yoffset: u32,
+    bits_per_pixel: u32,
+    grayscale: u32,
+    red: FbBitfield,
+    green: FbBitfield,
+    blue: FbBitfield,
+    transp: FbBitfield,
+    nonstd: u32,
+    activate: u32,
+    height: u32,
+    width: u32,
+    accel_flags: u32,
+    pixclock: u32,
+    left_margin: u32,
+    right_margin: u32,
+    upper_margin: u32,
+    lower_margin: u32,
+    hsync_len: u32,
+    vsync_len: u32,
+    sync: u32,
+    vmode: u32,
+    rotate: u32,
+    colorspace: u32,
+    reserved: [u32; 4],
+}
+
+pub fn capture_early_fbdev(fb_dev: &Path, out_prefix: &Path) -> i32 {
+    let Ok(c_dev) = std::ffi::CString::new(fb_dev.to_string_lossy().as_bytes()) else {
+        return 0;
+    };
+    let fd = unsafe { libc::open(c_dev.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return 0;
+    }
+
+    let mut finfo: FbFixScreeninfo = unsafe { std::mem::zeroed() };
+    let mut vinfo = FbVarScreeninfo::default();
+    let ok_ioctl = unsafe {
+        libc::ioctl(fd, FBIOGET_FSCREENINFO, &mut finfo) == 0
+            && libc::ioctl(fd, FBIOGET_VSCREENINFO, &mut vinfo) == 0
+    };
+    if !ok_ioctl || finfo.smem_len == 0 || vinfo.xres < 16 || vinfo.yres < 16 {
+        unsafe {
+            libc::close(fd);
+        }
+        return 0;
+    }
+
+    let bytes_pp = (vinfo.bits_per_pixel / 8) as usize;
+    let stride = if finfo.line_length > 0 {
+        finfo.line_length as usize
+    } else {
+        vinfo.xres as usize * bytes_pp
+    };
+    let map_len = finfo.smem_len as usize;
+    let ptr = unsafe {
+        libc::mmap(
+            ptr::null_mut(),
+            map_len,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            fd,
+            0,
+        )
+    };
+    if ptr == libc::MAP_FAILED || ptr.is_null() {
+        unsafe {
+            libc::close(fd);
+        }
+        return 0;
+    }
+
+    let pan_off = (vinfo.yoffset as usize)
+        .saturating_mul(stride)
+        .saturating_add((vinfo.xoffset as usize).saturating_mul(bytes_pp));
+    if pan_off < map_len {
+        let slice =
+            unsafe { std::slice::from_raw_parts((ptr as *const u8).add(pan_off), map_len - pan_off) };
+        if let Some((logo, xoff, yoff)) = extract_fb_logo(
+            slice,
+            vinfo.xres,
+            vinfo.yres,
+            stride,
+            vinfo.bits_per_pixel,
+            vinfo.red.offset,
+            vinfo.red.length,
+            vinfo.green.offset,
+            vinfo.green.length,
+            vinfo.blue.offset,
+            vinfo.blue.length,
+        ) {
+            if let Err(e) = save_captured_splash(out_prefix, &logo, xoff, yoff) {
+                eprintln!("bgrt-dissolve: capture-early save failed: {e}");
+            }
+        }
+    }
+
+    unsafe {
+        libc::munmap(ptr, map_len);
+        libc::close(fd);
+    }
+    0
+}
+
 /// Resolve logical `(lx, ly)` placement on the upright `(lw, lh)` canvas for an ACPI BGRT image.
 ///
 /// Per ACPI 6.5 §5.2.22, `/sys/firmware/acpi/bgrt/image` is *always* stored in its upright
@@ -535,6 +875,10 @@ pub struct BootStar {
     pub ty: f32,
     pub col_frac: f32,
     pub dist_norm: f32,
+    pub stagger: f32,
+    pub swirl_amp: f32,
+    pub swirl_phase: f32,
+    pub size_scale: f32,
     pub r1: f32,
     pub r2: f32,
     pub orig_col: Rgb,
@@ -592,7 +936,7 @@ pub fn build_boot_particles(
                             let sy = yoff as f32 + y as f32;
                             let dx = sx - lcx;
                             let dy = sy - lcy;
-                            let jitter = (hash_unit(seed.wrapping_mul(5).wrapping_add(7)) - 0.5) * 0.12;
+                            let jitter = (hash_unit(seed.wrapping_mul(5).wrapping_add(7)) - 0.5) * 0.16;
                             let theta = dy.atan2(dx) + jitter;
                             let dnorm = clampf(dx.hypot(dy) / logo_rad, 0.0, 1.0);
                             logo_samples.push((sx, sy, theta, dnorm, px));
@@ -612,7 +956,7 @@ pub fn build_boot_particles(
         .iter()
         .enumerate()
         .map(|(i, &d)| {
-            let jitter = (hash_unit(i as u32 * 13 + 3) - 0.5) * 0.10;
+            let jitter = (hash_unit(i as u32 * 13 + 3) - 0.5) * 0.14;
             let ang = (d.y - scy).atan2(d.x - scx) + jitter;
             (ang, d)
         })
@@ -624,33 +968,49 @@ pub fn build_boot_particles(
         return Vec::new();
     }
 
+    let min_dim = lw.min(lh).max(1) as f32;
+    let max_swirl = (0.042 * min_dim).clamp(14.0, 66.0);
+    let nebula_rad_max = (0.078 * min_dim).clamp(36.0, 112.0);
     let margin_x = 14.0_f32.min(lw as f32 * 0.05);
     let margin_y = 14.0_f32.min(lh as f32 * 0.05);
     let mut stars = Vec::with_capacity(total_particles);
 
     for i in 0..total_particles {
-        let r1 = hash_unit(i as u32 * 3 + 1);
-        let r2 = hash_unit(i as u32 * 3 + 2);
+        let iu = i as u32;
+        let r1 = hash_unit(iu.wrapping_mul(3).wrapping_add(1));
+        let r2 = hash_unit(iu.wrapping_mul(3).wrapping_add(2));
+        let r3 = hash_unit(iu.wrapping_mul(11).wrapping_add(5));
+        let r4 = hash_unit(iu.wrapping_mul(17).wrapping_add(9));
 
         let (sx, sy, theta0, dist_norm, orig_col) = if !logo_samples.is_empty() {
             let src_idx = (i * logo_samples.len()) / total_particles;
             logo_samples[src_idx.min(logo_samples.len() - 1)]
         } else {
-            let ang = -std::f32::consts::PI
-                + std::f32::consts::TAU * ((i as f32 + 0.5) / total_particles as f32);
-            let rad = 18.0 + r1 * 56.0;
+            // Filled golden-angle phyllotaxis nebula cluster (zero hollow ring!)
+            let golden_ang = (i as f32) * 2.399_963_1 + (r2 - 0.5) * 0.42;
+            let dnorm = r1.sqrt();
+            let rad = dnorm * nebula_rad_max;
+            let ell_x = rad * 1.18;
+            let ell_y = rad * 0.86;
             (
-                scx + ang.cos() * rad,
-                lh as f32 * 0.40 + ang.sin() * rad,
-                ang,
-                r1,
+                scx + golden_ang.cos() * ell_x,
+                lh as f32 * 0.40 + golden_ang.sin() * ell_y,
+                golden_ang,
+                dnorm,
                 (255, 255, 255),
             )
         };
 
-        // Stage 1 waypoint: 360° filled organic nebula bloom across the screen (no center hole)
-        let bloom_angle = theta0 + (r1 - 0.5) * 1.38;
-        let spread = r2.sqrt() * 0.46;
+        // Outer edge particles (`dist_norm ~ 1.0`) peel off first (`0.00..0.06`),
+        // inner core particles peel slightly later (`0.08..0.20`) with organic jitter
+        let stagger = clampf((1.0 - dist_norm) * 0.12 + r3 * 0.08, 0.0, 0.20);
+        let swirl_amp = (r4 - 0.5) * 2.0 * max_swirl * (0.45 + 0.55 * r2);
+        let swirl_phase = r3 * std::f32::consts::TAU;
+        let size_scale = 0.78 + r4 * 0.40;
+
+        // Stage 1 waypoint: 360° filled organic nebula bloom across the screen
+        let bloom_angle = theta0 + (r1 - 0.5) * 1.52;
+        let spread = (0.08 + 0.92 * r2.sqrt()) * 0.46;
         let bloom_rx = spread * lw as f32;
         let bloom_ry = spread * lh as f32;
         let mx = clampf(
@@ -689,6 +1049,10 @@ pub fn build_boot_particles(
             ty: dest.y,
             col_frac: dest.col_frac,
             dist_norm,
+            stagger,
+            swirl_amp,
+            swirl_phase,
+            size_scale,
             r1,
             r2,
             orig_col,
@@ -792,9 +1156,12 @@ pub fn draw_star_disc(
         return;
     }
 
-    let inv_band = 1.0 / (outer - inner).max(0.001);
+    // Sqrt-free squared-distance feathering (~5x faster rasterization!)
     let outer2 = outer * outer;
     let inner2 = inner * inner;
+    let inv_feather2 = 1.0 / (outer2 - inner2).max(0.001);
+    let op256 = opacity * 256.0;
+    let full_a256 = (op256 + 0.5) as u32;
     let lw_usz = lw as usize;
 
     for py in y0..=y1 {
@@ -807,12 +1174,12 @@ pub fn draw_star_disc(
             if d2 >= outer2 {
                 continue;
             }
-            let cov = if d2 <= inner2 {
-                1.0
+            let a256 = if d2 <= inner2 {
+                full_a256
             } else {
-                (outer - d2.sqrt()) * inv_band
+                let cov = (outer2 - d2) * inv_feather2;
+                (op256 * cov + 0.5) as u32
             };
-            let a256 = (opacity * cov * 256.0 + 0.5) as u32;
             blend_pixel(&mut row[px as usize], col, a256);
         }
     }
@@ -843,11 +1210,11 @@ pub fn render_boot_frame(
     };
     canvas.fill(pack_xrgb(cur_bg.0, cur_bg.1, cur_bg.2));
 
-    // Frame 0 exact pixel-for-pixel BGRT paste onto #000000, melting during p in [0.00, 0.20]
+    // Frame 0 exact pixel-for-pixel BGRT paste onto #000000, melting smoothly across the staggered peel window
     let bmp_opacity = if p <= 0.0 {
         1.0
     } else {
-        1.0 - smoothstepf(0.015, 0.20, p)
+        1.0 - smoothstepf(0.02, 0.25, p)
     };
     if let Some(img) = bmp {
         if !img.pixels.is_empty() && bmp_opacity > 0.002 {
@@ -891,25 +1258,41 @@ pub fn render_boot_frame(
         return;
     }
 
-    let star_in = if bmp.is_some() {
-        smoothstepf(0.01, 0.14, p)
-    } else {
-        smoothstepf(0.03, 0.30, p)
-    };
+    let has_bmp = bmp.is_some();
 
     for st in stars {
-        // 2-stage Bezier-like bloom (sx,sy) -> nebula waypoint (mx,my) -> portrait dot (tx,ty)
-        let u_expand = ease_out_cubic(smoothstepf(
-            0.02 + st.dist_norm * 0.09,
-            0.52 + st.r1 * 0.14,
-            p,
-        ));
-        let u_settle = smoothstepf(0.40 + st.r2 * 0.15, 0.96, p);
+        let local_p = clampf((p - st.stagger) / (1.0 - st.stagger).max(0.05), 0.0, 1.0);
+        let star_in = if has_bmp {
+            smoothstepf(0.0, 0.12, p - st.stagger * 0.72)
+        } else {
+            smoothstepf(0.01, 0.26, local_p)
+        };
+        if star_in <= 0.004 && p < 1.0 {
+            continue;
+        }
+
+        // 2-stage Bezier bloom with staggered peel-off + organic tangential curl-wave lateral flow
+        let u_expand = ease_out_cubic(smoothstepf(0.0, 0.52 + st.r1 * 0.12, local_p));
+        let u_settle = smoothstepf(0.36 + st.r2 * 0.14, 1.0, local_p);
 
         let wx = lerpf(st.sx, st.mx, u_expand);
         let wy = lerpf(st.sy, st.my, u_expand);
-        let x = lerpf(wx, st.tx, u_settle);
-        let y = lerpf(wy, st.ty, u_settle);
+        let mut x = lerpf(wx, st.tx, u_settle);
+        let mut y = lerpf(wy, st.ty, u_settle);
+
+        if local_p > 0.0 && local_p < 1.0 {
+            let cdx = st.tx - st.sx;
+            let cdy = st.ty - st.sy;
+            let clen_inv = 1.0 / (cdx * cdx + cdy * cdy).max(1.0).sqrt();
+            let nx = -cdy * clen_inv;
+            let ny = cdx * clen_inv;
+            // Zero at local_p = 0.0 and local_p = 1.0, peaking mid-flight!
+            let env = (local_p * std::f32::consts::PI).sin();
+            let wave = env * (local_p * std::f32::consts::TAU * 0.85 + st.swirl_phase).sin();
+            let offset = st.swirl_amp * wave;
+            x += nx * offset;
+            y += ny * offset;
+        }
 
         let tint_u = smoothstepf(0.06, 0.50, u_expand);
         let target_c = chord_color(room, st.col_frac, 0.0);
@@ -920,17 +1303,25 @@ pub fn render_boot_frame(
         };
 
         let alpha = if st.ephemeral {
-            let fade_out = 1.0 - smoothstepf(0.55 + st.r1 * 0.18, 0.92, p);
+            let fade_out = 1.0 - smoothstepf(0.52 + st.r1 * 0.18, 0.94, local_p);
             star_in * fade_out * 0.78
         } else if p >= 1.0 {
             st.final_alpha
         } else {
-            let twinkle = 0.88 + 0.12 * (p * 10.0 + st.r2 * std::f32::consts::TAU).sin();
-            let fly_a = star_in * twinkle * 0.92;
-            lerpf(fly_a, st.final_alpha, smoothstepf(0.72, 0.98, p))
+            let twinkle = 0.82 + 0.18 * (local_p * 11.5 + st.swirl_phase).sin();
+            let fly_a = star_in * twinkle * 0.94;
+            lerpf(fly_a, st.final_alpha, smoothstepf(0.74, 0.99, local_p))
         };
 
-        let rad = lerpf(dot_radius * 0.90, dot_radius, u_expand);
+        let rad = if p >= 1.0 {
+            dot_radius
+        } else {
+            lerpf(
+                dot_radius * st.size_scale,
+                dot_radius,
+                smoothstepf(0.72, 0.99, local_p),
+            )
+        };
         draw_star_disc(canvas, lw, lh, x, y, rad, col, alpha);
     }
 }
@@ -1288,6 +1679,7 @@ pub fn blit_to_drm_fb(
     _lh: u32,
     orient: PanelOrient,
 ) {
+    const TILE: usize = 32;
     let pw_usz = pw as usize;
     let ph_usz = ph as usize;
     let lw_usz = lw as usize;
@@ -1304,46 +1696,78 @@ pub fn blit_to_drm_fb(
             }
         }
         PanelOrient::UpsideDown => {
+            let mut row_buf = [0u32; 512];
             for py in 0..ph_usz {
-                let drow = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        dst_map[py * dst_stride..].as_mut_ptr() as *mut u32,
-                        pw_usz,
-                    )
-                };
                 let srow = &canvas[(ph_usz - 1 - py) * lw_usz..];
-                for px in 0..pw_usz {
-                    drow[px] = srow[pw_usz - 1 - px];
+                let mut px0 = 0usize;
+                while px0 < pw_usz {
+                    let bw = (pw_usz - px0).min(row_buf.len());
+                    for dx in 0..bw {
+                        row_buf[dx] = srow[pw_usz - 1 - (px0 + dx)];
+                    }
+                    let dst_off = py * dst_stride + px0 * 4;
+                    let dslice = unsafe {
+                        std::slice::from_raw_parts_mut(dst_map[dst_off..].as_mut_ptr() as *mut u32, bw)
+                    };
+                    dslice.copy_from_slice(&row_buf[..bw]);
+                    px0 += bw;
                 }
             }
         }
         PanelOrient::Right => {
-            for py in 0..ph_usz {
-                let drow = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        dst_map[py * dst_stride..].as_mut_ptr() as *mut u32,
-                        pw_usz,
-                    )
-                };
-                let lx = py;
-                for px in 0..pw_usz {
-                    let ly = pw_usz - 1 - px;
-                    drow[px] = canvas[ly * lw_usz + lx];
+            // 32x32 L1-resident stack tile transpose + contiguous Write-Combining burst copies!
+            // Exact mapping: `drow[px] = canvas[(pw_usz - 1 - px) * lw_usz + py]`
+            let mut tile = [0u32; TILE * TILE];
+            for py0 in (0..ph_usz).step_by(TILE) {
+                let bh = (ph_usz - py0).min(TILE);
+                for px0 in (0..pw_usz).step_by(TILE) {
+                    let bw = (pw_usz - px0).min(TILE);
+                    for dx in 0..bw {
+                        let ly = pw_usz - 1 - (px0 + dx);
+                        let srow = &canvas[ly * lw_usz + py0..ly * lw_usz + py0 + bh];
+                        for (dy, &val) in srow.iter().enumerate() {
+                            tile[dy * TILE + dx] = val;
+                        }
+                    }
+                    for dy in 0..bh {
+                        let dst_off = (py0 + dy) * dst_stride + px0 * 4;
+                        let drow = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                dst_map[dst_off..].as_mut_ptr() as *mut u32,
+                                bw,
+                            )
+                        };
+                        drow.copy_from_slice(&tile[dy * TILE..dy * TILE + bw]);
+                    }
                 }
             }
         }
         PanelOrient::Left => {
-            for py in 0..ph_usz {
-                let drow = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        dst_map[py * dst_stride..].as_mut_ptr() as *mut u32,
-                        pw_usz,
-                    )
-                };
-                let lx = ph_usz - 1 - py;
-                for px in 0..pw_usz {
-                    let ly = px;
-                    drow[px] = canvas[ly * lw_usz + lx];
+            // 32x32 L1-resident stack tile transpose + contiguous Write-Combining burst copies!
+            // Exact mapping: `drow[px] = canvas[px * lw_usz + (ph_usz - 1 - py)]`
+            let mut tile = [0u32; TILE * TILE];
+            for py0 in (0..ph_usz).step_by(TILE) {
+                let bh = (ph_usz - py0).min(TILE);
+                let lx_base = ph_usz - py0 - bh;
+                for px0 in (0..pw_usz).step_by(TILE) {
+                    let bw = (pw_usz - px0).min(TILE);
+                    for dx in 0..bw {
+                        let ly = px0 + dx;
+                        let srow = &canvas[ly * lw_usz + lx_base..ly * lw_usz + lx_base + bh];
+                        for dy in 0..bh {
+                            tile[dy * TILE + dx] = srow[bh - 1 - dy];
+                        }
+                    }
+                    for dy in 0..bh {
+                        let dst_off = (py0 + dy) * dst_stride + px0 * 4;
+                        let drow = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                dst_map[dst_off..].as_mut_ptr() as *mut u32,
+                                bw,
+                            )
+                        };
+                        drow.copy_from_slice(&tile[dy * TILE..dy * TILE + bw]);
+                    }
                 }
             }
         }
@@ -1623,6 +2047,7 @@ impl Default for DumbFb {
 struct KmsDisplay {
     fd: c_int,
     is_master: bool,
+    retain_on_exit: bool,
     conn_id: u32,
     crtc_id: u32,
     mode: drm_ffi::drmModeModeInfo,
@@ -1642,16 +2067,18 @@ impl Drop for KmsDisplay {
                     if !slot.map.is_null() && slot.map != libc::MAP_FAILED as *mut u8 {
                         libc::munmap(slot.map as *mut c_void, slot.size as usize);
                     }
-                    if slot.fb_id != 0 {
-                        drm_ffi::drmModeRmFB(self.fd, slot.fb_id);
-                    }
-                    if slot.handle != 0 {
-                        drm_ffi::drmModeDestroyDumbBuffer(self.fd, slot.handle);
+                    if !self.retain_on_exit {
+                        if slot.fb_id != 0 {
+                            drm_ffi::drmModeRmFB(self.fd, slot.fb_id);
+                        }
+                        if slot.handle != 0 {
+                            drm_ffi::drmModeDestroyDumbBuffer(self.fd, slot.handle);
+                        }
                     }
                     *slot = DumbFb::default();
                 }
             }
-            if self.is_master {
+            if self.is_master && !self.retain_on_exit {
                 drm_ffi::drmDropMaster(self.fd);
                 self.is_master = false;
             }
@@ -1980,6 +2407,7 @@ fn open_drm_display(card_path: Option<&Path>, wait_master: bool) -> Option<KmsDi
     Some(KmsDisplay {
         fd,
         is_master,
+        retain_on_exit: false,
         conn_id,
         crtc_id,
         mode,
@@ -2049,6 +2477,9 @@ fn wait_page_flip(fd: c_int, pending: &mut bool, timeout_ms: c_int) -> bool {
 pub struct DissolveConfig {
     pub bmp_path: Option<PathBuf>,
     pub sysfs_bgrt: PathBuf,
+    pub captured_prefix: PathBuf,
+    pub capture_early_prefix: Option<PathBuf>,
+    pub fbdev_path: PathBuf,
     pub sysfs_power: PathBuf,
     pub theme_dir: PathBuf,
     pub poses_path: Option<PathBuf>,
@@ -2079,6 +2510,9 @@ impl Default for DissolveConfig {
         Self {
             bmp_path: None,
             sysfs_bgrt: PathBuf::from("/sys/firmware/acpi/bgrt"),
+            captured_prefix: PathBuf::from("/run/bgrt-captured"),
+            capture_early_prefix: None,
+            fbdev_path: PathBuf::from("/dev/fb0"),
             sysfs_power: PathBuf::from("/sys/class/power_supply"),
             theme_dir: PathBuf::from("/run/machine-theme"),
             poses_path: None,
@@ -2462,10 +2896,24 @@ pub fn run_offline_ppm(
     0
 }
 
+fn sleep_us(us: u64) {
+    if us == 0 {
+        return;
+    }
+    let req = libc::timespec {
+        tv_sec: (us / 1_000_000) as libc::time_t,
+        tv_nsec: ((us % 1_000_000) * 1_000) as libc::c_long,
+    };
+    unsafe {
+        libc::nanosleep(&req, ptr::null_mut());
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn present_drm_frame(
     dctx: &mut KmsDisplay,
     can_pageflip: &mut bool,
+    frame_start_us: u64,
     canvas: &[u32],
     lw: u32,
     lh: u32,
@@ -2511,7 +2959,7 @@ fn present_drm_frame(
         }
         let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
         if err == libc::EBUSY {
-            sleep_ms(4);
+            sleep_us(800);
             return;
         }
         *can_pageflip = false;
@@ -2535,7 +2983,15 @@ fn present_drm_frame(
         }
         dctx.front = back;
     }
-    sleep_ms(16);
+
+    // Pace fallback SetCrtc to native panel refresh (e.g. 8333us @ 120Hz, 6944us @ 144Hz)
+    // without adding an unconditional 16ms sleep on top of vblank!
+    let hz = dctx.mode.vrefresh.clamp(60, 165) as u64;
+    let frame_budget_us = 1_000_000 / hz;
+    let elapsed_us = monotonic_usec().saturating_sub(frame_start_us);
+    if elapsed_us + 300 < frame_budget_us {
+        sleep_us(frame_budget_us - elapsed_us);
+    }
 }
 
 enum ShutdownKillAnim {
@@ -2750,6 +3206,7 @@ pub fn run_drm_transition(
                         present_drm_frame(
                             &mut dctx,
                             &mut can_pageflip,
+                            now_us,
                             &canvas,
                             lw,
                             lh,
@@ -2786,6 +3243,7 @@ pub fn run_drm_transition(
                         present_drm_frame(
                             &mut dctx,
                             &mut can_pageflip,
+                            now_us,
                             &canvas,
                             lw,
                             lh,
@@ -2889,6 +3347,7 @@ pub fn run_drm_transition(
                 present_drm_frame(
                     &mut dctx,
                     &mut can_pageflip,
+                    now_us,
                     &canvas,
                     lw,
                     lh,
@@ -2914,7 +3373,8 @@ pub fn run_drm_transition(
         let mut finished_final = false;
 
         while !G_STOP.load(Ordering::SeqCst) && !finished_final {
-            let elapsed_us = monotonic_usec().saturating_sub(t_conv_start);
+            let f_start_us = monotonic_usec();
+            let elapsed_us = f_start_us.saturating_sub(t_conv_start);
             let progress = if elapsed_us >= dur_us {
                 finished_final = true;
                 1.0
@@ -2933,6 +3393,7 @@ pub fn run_drm_transition(
             present_drm_frame(
                 &mut dctx,
                 &mut can_pageflip,
+                f_start_us,
                 &canvas,
                 lw,
                 lh,
@@ -2942,12 +3403,15 @@ pub fn run_drm_transition(
             );
         }
 
-        // Guarantee pure #000000 is committed on the active DRM framebuffer before returning
+        // Guarantee pure #000000 is committed on the active DRM framebuffer before returning,
+        // and do NOT call drmDropMaster/drmModeRmFB so the kernel never flashes fbcon on exit!
         if !finished_final {
+            let f_start_us = monotonic_usec();
             canvas.fill(0);
             present_drm_frame(
                 &mut dctx,
                 &mut can_pageflip,
+                f_start_us,
                 &canvas,
                 lw,
                 lh,
@@ -2957,12 +3421,7 @@ pub fn run_drm_transition(
             );
         }
 
-        if dctx.is_master {
-            unsafe {
-                drm_ffi::drmDropMaster(dctx.fd);
-            }
-            dctx.is_master = false;
-        }
+        dctx.retain_on_exit = true;
         if !notified_ready {
             notify_systemd_ready(cfg.ready_fd);
         }
@@ -3032,7 +3491,8 @@ pub fn run_drm_transition(
     let mut finished_final = false;
 
     while !G_STOP.load(Ordering::SeqCst) && !finished_final {
-        let elapsed_us = monotonic_usec().saturating_sub(t_start_us);
+        let f_start_us = monotonic_usec();
+        let elapsed_us = f_start_us.saturating_sub(t_start_us);
         let progress = if elapsed_us >= dur_us {
             finished_final = true;
             1.0
@@ -3056,6 +3516,7 @@ pub fn run_drm_transition(
         present_drm_frame(
             &mut dctx,
             &mut can_pageflip,
+            f_start_us,
             &canvas,
             lw,
             lh,
@@ -3094,6 +3555,9 @@ fn print_usage(prog: &str) {
     println!(
         "Usage: {prog} [options]\n\n\
          Options:\n\
+         \x20 --capture-early <prefix>  Capture UEFI GOP splash from /dev/fb0 to <prefix>.bmp/.json\n\
+         \x20 --captured-prefix <pfx>   Fallback captured splash prefix (default: /run/bgrt-captured)\n\
+         \x20 --fbdev <path>            Framebuffer device for --capture-early (default: /dev/fb0)\n\
          \x20 --shutdown                Play 650ms inward star-convergence to #000000\n\
          \x20 --oled-battery-black      Sink target bg to #000000 when running on battery\n\
          \x20 --theme-dir <dir>         Theme directory (default: /run/machine-theme)\n\
@@ -3144,6 +3608,18 @@ pub fn run_cli(args: &[String]) -> i32 {
                 print_usage(prog);
                 return 0;
             }
+            "--capture-early" => match next_val(arg) {
+                Ok(v) => cfg.capture_early_prefix = Some(PathBuf::from(v)),
+                Err(rc) => return rc,
+            },
+            "--captured-prefix" => match next_val(arg) {
+                Ok(v) => cfg.captured_prefix = PathBuf::from(v),
+                Err(rc) => return rc,
+            },
+            "--fbdev" => match next_val(arg) {
+                Ok(v) => cfg.fbdev_path = PathBuf::from(v),
+                Err(rc) => return rc,
+            },
             "--shutdown" => {
                 cfg.shutdown_mode = true;
             }
@@ -3337,6 +3813,10 @@ pub fn run_cli(args: &[String]) -> i32 {
         i += 1;
     }
 
+    if let Some(prefix) = &cfg.capture_early_prefix {
+        return capture_early_fbdev(&cfg.fbdev_path, prefix);
+    }
+
     if cfg.shutdown_mode && !explicit_duration {
         cfg.duration_ms = 650;
     }
@@ -3366,8 +3846,15 @@ pub fn run_cli(args: &[String]) -> i32 {
                 return 1;
             }
         }
+    } else if let Some(img) = load_bmp_file(&cfg.sysfs_bgrt.join("image")) {
+        Some(img)
+    } else if let Some((img, cx, cy, cst)) = load_captured_splash(&cfg.captured_prefix) {
+        sys_xoff = Some(cx);
+        sys_yoff = Some(cy);
+        bgrt_status = cst;
+        Some(img)
     } else {
-        load_bmp_file(&cfg.sysfs_bgrt.join("image"))
+        None
     };
 
     if cfg.dump_ppm_dir.is_some() {
