@@ -744,28 +744,41 @@ wlan0\t005CA8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0
 
         // 3) Live loopback TCP Continuity node mock + Stage companion star & whisper
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
+        let stop_srv = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_srv_bg = std::sync::Arc::clone(&stop_srv);
         let server = thread::spawn(move || {
-            if let Ok((mut sock, _)) = listener.accept() {
-                let mut len_b = [0u8; 4];
-                if sock.read_exact(&mut len_b).is_ok() {
-                    let n = u32::from_be_bytes(len_b) as usize;
-                    let mut buf = vec![0u8; n];
-                    sock.read_exact(&mut buf).unwrap();
-                    let req: Value = serde_json::from_slice(&buf).unwrap();
-                    assert_eq!(req["op"], "ping");
-                    assert_eq!(req["token"], "secret_tok_prana");
-                    let rep = serde_json::to_vec(&json!({
-                        "ok": true,
-                        "peer_id": "pixel10",
-                        "label": "プラナ",
-                        "battery_pct": 84,
-                        "user_active": true
-                    }))
-                    .unwrap();
-                    sock.write_all(&(rep.len() as u32).to_be_bytes()).unwrap();
-                    sock.write_all(&rep).unwrap();
-                    sock.flush().unwrap();
+            while !stop_srv_bg.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut sock, _)) => {
+                        let _ = sock.set_nonblocking(false);
+                        let _ = sock.set_read_timeout(Some(Duration::from_millis(250)));
+                        let mut len_b = [0u8; 4];
+                        if sock.read_exact(&mut len_b).is_ok() {
+                            let n = u32::from_be_bytes(len_b) as usize;
+                            let mut buf = vec![0u8; n];
+                            sock.read_exact(&mut buf).unwrap();
+                            let req: Value = serde_json::from_slice(&buf).unwrap();
+                            assert_eq!(req["op"], "ping");
+                            assert_eq!(req["token"], "secret_tok_prana");
+                            let rep = serde_json::to_vec(&json!({
+                                "ok": true,
+                                "peer_id": "pixel10",
+                                "label": "プラナ",
+                                "battery_pct": 84,
+                                "user_active": true
+                            }))
+                            .unwrap();
+                            sock.write_all(&(rep.len() as u32).to_be_bytes()).unwrap();
+                            sock.write_all(&rep).unwrap();
+                            sock.flush().unwrap();
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
                 }
             }
         });
@@ -816,10 +829,9 @@ wlan0\t005CA8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0
         );
         let t_base = app.t0 + 1.0;
         let _ = app.request_constellation_probe(t_base, 0.0);
-        server.join().unwrap();
 
-        // Wait briefly for worker mutex handoff
-        for _ in 0..40 {
+        // Wait for worker mutex handoff while mock server stays alive for any repeat probes
+        for _ in 0..80 {
             app.poll_constellation(t_base + 0.5);
             if app.companion_stars.iter().any(|s| s.online) {
                 break;
@@ -846,5 +858,9 @@ wlan0\t005CA8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0
         });
         assert!(!submit);
         assert!(!app.touch_kbd_open);
+
+        drop(app);
+        stop_srv.store(true, Ordering::SeqCst);
+        server.join().unwrap();
     }
 }
