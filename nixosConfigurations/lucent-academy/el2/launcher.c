@@ -22,6 +22,46 @@ static const EFI_GUID boot_partuuid = BOOT_PARTUUID;
 /* Keep an absolute data reference so PE carries a relocation directory even
  * when LLVM otherwise emits only PC-relative AArch64 instructions. */
 static CHAR16 * volatile banner = L"Entry-scoped EL2 launcher\r\n";
+static EFI_TEXT_OUTPUT_STRING orig_output_string;
+static EFI_TEXT_CLEAR_SCREEN orig_clear_screen;
+static EFI_TEXT_ENABLE_CURSOR orig_enable_cursor;
+static BOOLEAN conout_muted;
+
+static EFI_STATUS EFIAPI noop_output_string(SIMPLE_TEXT_OUTPUT_INTERFACE *out, CHAR16 *text) {
+    (void)out;
+    (void)text;
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS EFIAPI noop_clear_screen(SIMPLE_TEXT_OUTPUT_INTERFACE *out) {
+    (void)out;
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS EFIAPI noop_enable_cursor(SIMPLE_TEXT_OUTPUT_INTERFACE *out, BOOLEAN enable) {
+    (void)out;
+    (void)enable;
+    return EFI_SUCCESS;
+}
+
+static void mute_conout(void) {
+    if (!st || !st->ConOut || conout_muted) return;
+    orig_output_string = st->ConOut->OutputString;
+    orig_clear_screen = st->ConOut->ClearScreen;
+    orig_enable_cursor = st->ConOut->EnableCursor;
+    if (st->ConOut->OutputString) st->ConOut->OutputString = noop_output_string;
+    if (st->ConOut->ClearScreen) st->ConOut->ClearScreen = noop_clear_screen;
+    if (st->ConOut->EnableCursor) st->ConOut->EnableCursor = noop_enable_cursor;
+    conout_muted = TRUE;
+}
+
+static void restore_conout(void) {
+    if (!st || !st->ConOut || !conout_muted) return;
+    st->ConOut->OutputString = orig_output_string;
+    st->ConOut->ClearScreen = orig_clear_screen;
+    st->ConOut->EnableCursor = orig_enable_cursor;
+    conout_muted = FALSE;
+}
 
 static void copy_bytes(void *to, const void *from, UINTN n) {
     UINT8 *d = to;
@@ -52,6 +92,8 @@ static void hex_status(EFI_STATUS status) {
 static EFI_NORETURN void stop(CHAR16 *where, EFI_STATUS status) {
     /* A returning child might have armed the firmware watchdog again. */
     bs->SetWatchdogTimer(0, 0, 0, NULL);
+    restore_conout();
+    if (st->ConOut && st->ConOut->EnableCursor) st->ConOut->EnableCursor(st->ConOut, TRUE);
     say(L"\r\nEL2 launcher STOP: "); say(where); say(L" (");
     hex_status(status); say(L")\r\nReset the machine before choosing another entry.\r\n");
 #ifdef LAUNCHER_TEST
@@ -162,7 +204,6 @@ static EFI_DEVICE_PATH *file_path(EFI_HANDLE volume, CHAR16 *path) {
 static EFI_HANDLE load(EFI_HANDLE volume, CHAR16 *path, BOOLEAN driver) {
     EFI_DEVICE_PATH *dp = file_path(volume, path);
     EFI_HANDLE image = NULL;
-    say(L"Load "); say(path); say(L"\r\n");
     EFI_STATUS status = bs->LoadImage(FALSE, parent, dp, NULL, 0, &image);
     /* Keep the device path alive: driver LoadedImage/FilePath and hooks may use it. */
     require_ok(status, L"LoadImage (signature, path or image failure)");
@@ -181,15 +222,15 @@ static EFI_HANDLE load(EFI_HANDLE volume, CHAR16 *path, BOOLEAN driver) {
 }
 
 static void start_driver(EFI_HANDLE image, CHAR16 *name) {
-    say(L"Start "); say(name); say(L"\r\n");
     require_ok(bs->StartImage(image, NULL, NULL), name);
     /* Successful drivers remain loaded; never UnloadImage them. */
 }
 
 EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *table) {
     parent = image; st = table; bs = st->BootServices;
-    if (st->ConOut) st->ConOut->EnableCursor(st->ConOut, TRUE);
-    say(banner);
+    (void)banner;
+    conout_muted = FALSE;
+    mute_conout();
     require_ok(bs->SetWatchdogTimer(0, 0, 0, NULL), L"disable boot watchdog");
     require_secure_boot();
     EFI_LOADED_IMAGE *self = NULL;
@@ -205,7 +246,8 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *table) {
     EFI_HANDLE slbounce = load(self->DeviceHandle, SLBOUNCE_PATH, TRUE);
     start_driver(slbounce, L"slbounce");
     EFI_HANDLE uki = load(boot, UKI_PATH, FALSE);
-    say(L"Start signed EL2 UKI\r\n");
+    /* Keep ConOut muted across StartImage(uki) so qebspil's DTB and
+     * ExitBootServices callbacks do not paint text over the firmware BGRT. */
     EFI_STATUS status = bs->StartImage(uki, NULL, NULL);
     /* Even EFI_SUCCESS means the OS returned; it is never a menu fallback. */
     stop(L"UKI returned", status);

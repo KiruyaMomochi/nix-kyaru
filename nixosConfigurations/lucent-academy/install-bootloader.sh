@@ -164,6 +164,6 @@ fi
 # boots that generation's EL1 entry instead of a newer EL2 one.
 if [ -n "$el2_installed" ] && [ "$el2_gen" = "$current_gen" ]; then default="lucent-el2.conf"; fi
 if [ -z "$default" ]; then default="nixos-generation-${gens[-1]}.conf"; fi
-printf 'timeout 5\ndefault %s\nconsole-mode keep\n' "$default" > "$esp/loader/loader.conf.tmp"
+printf 'timeout 0\ndefault %s\nconsole-mode keep\n' "$default" > "$esp/loader/loader.conf.tmp"
 mv "$esp/loader/loader.conf.tmp" "$esp/loader/loader.conf"
 sync
