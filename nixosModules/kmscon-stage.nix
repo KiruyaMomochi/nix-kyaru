@@ -9,13 +9,13 @@
 let
   inherit (lib)
     concatStringsSep
+     escapeShellArgs
     filterAttrs
     genList
     getExe
     hasInfix
     literalExpression
     mkDefault
-    mkEnableOption
     mkForce
     mkIf
     mkMerge
@@ -76,13 +76,13 @@ let
     builtins.toJSON {
       inherit (config.networking) hostName;
       inherit (cfg) user vtCount oledBatteryBlack;
-      libpamPath = "${config.security.pam.package}/lib/libpam.so.0";
       nushellPath = "${pkgs.nushell}/bin/nu";
       sessions = cfg.guiSessions;
     }
   );
 
   stageExe = getExe cfg.stagePackage;
+  bgrtExe = "${cfg.bgrtDissolve.package}/bin/bgrt-dissolve";
 
   mkKmsconCommand =
     vtToken:
@@ -128,73 +128,33 @@ let
     else
       "auto";
 
-  # Zero-flicker UEFI BGRT -> kmscon-stage handoff script:
-  # Reads live tty1 palette from `/run/machine-theme/current.json` (or `#000000` when
-  # running unplugged with `oledBatteryBlack`), plays `bgrt-dissolve --hold-until-signal`
-  # for `durationMs`, then notifies systemd once `drmDropMaster` has completed so `greetd`
-  # takes over DRM Master with the pure stage background still held on the CRTC!
-  bgrtDissolveScript = pkgs.writeShellScript "bgrt-dissolve-handoff" ''
-    set -euo pipefail
-    eval "$(${pkgs.python3}/bin/python3 - <<'PY'
-import json
-from pathlib import Path
+  bgrtBootCommand = escapeShellArgs (
+    [
+      bgrtExe
+      "--duration-ms"
+      (toString cfg.bgrtDissolve.durationMs)
+      "--orientation"
+      cfg.bgrtDissolve.orientation
+      "--pid-file"
+      "/run/bgrt-dissolve.pid"
+      "--hold-until-signal"
+      "--hold-timeout-ms"
+      "8000"
+    ]
+    ++ optional cfg.oledBatteryBlack "--oled-battery-black"
+  );
 
-bg, cl, cm, cr = "23,16,24", "205,156,245", "234,155,224", "243,139,181"
-cur = Path("/run/machine-theme/current.json")
-if cur.is_file():
-    try:
-        r1 = json.loads(cur.read_text()).get("rooms", {}).get("tty1", {})
-        fmt = lambda k, d: ",".join(map(str, r1[k])) if k in r1 else d
-        bg, cl, cm, cr = fmt("bg", bg), fmt("c_left", cl), fmt("c_mid", cm), fmt("c_right", cr)
-    except Exception:
-        pass
-
-oled_black = ${if cfg.oledBatteryBlack then "True" else "False"}
-if oled_black:
-    ps = Path("/sys/class/power_supply")
-    if ps.is_dir():
-        discharging = False
-        mains = []
-        has_bat = False
-        for e in ps.iterdir():
-            t = (e / "type").read_text().strip() if (e / "type").is_file() else ""
-            if t == "Battery":
-                has_bat = True
-                if (e / "status").is_file() and (e / "status").read_text().strip() == "Discharging":
-                    discharging = True
-            elif t in ("Mains", "USB") and (e / "online").is_file():
-                v = (e / "online").read_text().strip()
-                if v in ("0", "1"):
-                    mains.append(int(v))
-        if has_bat and (discharging or (mains and all(v == 0 for v in mains))):
-            bg = "0,0,0"
-
-print(f"BG='{bg}' CLEFT='{cl}' CMID='{cm}' CRIGHT='{cr}'")
-PY
-    )"
-
-    ${getExe cfg.bgrtDissolve.package} \
-      --duration-ms ${toString cfg.bgrtDissolve.durationMs} \
-      --orientation ${cfg.bgrtDissolve.orientation} \
-      --bg "$BG" \
-      --c-left "$CLEFT" \
-      --c-mid "$CMID" \
-      --c-right "$CRIGHT" \
-      --hold-until-signal &
-    pid=$!
-    echo "$pid" > /run/bgrt-dissolve.pid
-
-    # Wait until dissolve finishes and drops DRM Master (`durationMs` + 60ms settle),
-    # then signal READY so `greetd.service` starts `kmscon` seamlessly on top!
-    sleep_sec="$(${pkgs.python3}/bin/python3 -c "print(f'{(${toString cfg.bgrtDissolve.durationMs} + 60) / 1000.0:.3f}')")"
-    sleep "$sleep_sec"
-    ${config.systemd.package}/bin/systemd-notify --ready || true
-
-    # Safety timeout (8s) in case kmscon-stage doesn't send SIGTERM earlier
-    ( sleep 8; kill -TERM "$pid" 2>/dev/null || true ) &
-    wait "$pid" || true
-    rm -f /run/bgrt-dissolve.pid
-  '';
+  bgrtShutdownCommand = escapeShellArgs (
+    [
+      bgrtExe
+      "--shutdown"
+      "--duration-ms"
+      (toString cfg.bgrtDissolve.shutdownDurationMs)
+      "--orientation"
+      cfg.bgrtDissolve.orientation
+    ]
+    ++ optional cfg.oledBatteryBlack "--oled-battery-black"
+  );
 
   extraVts = genList (i: "tty${toString (i + 2)}") (cfg.vtCount - 1);
 in
@@ -244,27 +204,39 @@ in
       type = types.package;
       default = pkgs.kyaru.kmscon-stage;
       defaultText = literalExpression "pkgs.kyaru.kmscon-stage";
-      description = "Package providing the `kmscon-stage` executable.";
+      description = "Package providing the `kmscon-stage` and `bgrt-dissolve` executables.";
     };
 
     bgrtDissolve = {
       enable = mkOption {
         type = types.bool;
         default = true;
-        description = "Dissolve the UEFI BGRT firmware logo smoothly into the tty1 stage background before greetd starts.";
+        description = "Dissolve the UEFI BGRT firmware logo smoothly into the sleeping portrait before greetd starts.";
+      };
+
+      shutdownEnable = mkOption {
+        type = types.bool;
+        default = true;
+        description = "Play the 650ms inward star-convergence animation to `#000000` on poweroff/reboot.";
       };
 
       package = mkOption {
         type = types.package;
-        default = pkgs.kyaru.bgrt-dissolve;
-        defaultText = literalExpression "pkgs.kyaru.bgrt-dissolve";
-        description = "Package providing `bgrt-dissolve`.";
+        default = cfg.stagePackage;
+        defaultText = literalExpression "config.kyaru.desktop.kmsconStage.stagePackage";
+        description = "Package providing `bin/bgrt-dissolve`.";
       };
 
       durationMs = mkOption {
         type = types.ints.between 200 10000;
         default = 1150;
-        description = "Duration of the BGRT star-ring dissolve in milliseconds.";
+        description = "Duration of the 2-stage Bezier BGRT dissolve in milliseconds.";
+      };
+
+      shutdownDurationMs = mkOption {
+        type = types.ints.between 200 5000;
+        default = 650;
+        description = "Duration of the shutdown inward star-convergence in milliseconds.";
       };
 
       orientation = mkOption {
@@ -413,17 +385,23 @@ in
     }
 
     # --------------------------------------------------------------------------
-    # 4. Early Boot UEFI BGRT Star-Ring Dissolve (`bgrt-dissolve.service`)
+    # 4. Early Boot 2-Stage Bezier BGRT Dissolve (`bgrt-dissolve.service`)
     # --------------------------------------------------------------------------
     (mkIf cfg.bgrtDissolve.enable {
       systemd.services.bgrt-dissolve = {
-        description = "Dissolve UEFI BGRT firmware splash into kmscon-stage background";
+        description = "Dissolve UEFI BGRT firmware splash into kmscon-stage sleeping portrait";
         wantedBy = [ "graphical.target" ];
         after =
-          [ "systemd-udev-trigger.service" "systemd-vconsole-setup.service" ]
+          [
+            "systemd-udev-trigger.service"
+            "systemd-vconsole-setup.service"
+          ]
           ++ optional config.kyaru.theme.enable "machine-theme.service";
         wants = optional config.kyaru.theme.enable "machine-theme.service";
-        before = [ "greetd.service" "display-manager.service" ];
+        before = [
+          "greetd.service"
+          "display-manager.service"
+        ];
         unitConfig = {
           DefaultDependencies = false;
           Conflicts = [ "shutdown.target" ];
@@ -431,16 +409,51 @@ in
         };
         serviceConfig = {
           Type = "notify";
-          NotifyAccess = "all";
+          NotifyAccess = "main";
           RemainAfterExit = true;
-          ExecStart = "${bgrtDissolveScript}";
+          ExecStart = bgrtBootCommand;
           Restart = "no";
         };
       };
     })
 
     # --------------------------------------------------------------------------
-    # 5. Smooth KDE Plasma 6 Handoff (Disable jarring black-gear KSplash)
+    # 5. Shutdown / Reboot Star-Convergence (`kmscon-shutdown.service`)
+    # --------------------------------------------------------------------------
+    (mkIf cfg.bgrtDissolve.shutdownEnable {
+      systemd.services.kmscon-shutdown = {
+        description = "Converge kmscon-stage starlight to #000000 before poweroff/reboot";
+        wantedBy = [
+          "poweroff.target"
+          "reboot.target"
+          "halt.target"
+        ];
+        after = [
+          "display-manager.service"
+          "greetd.service"
+          "multi-user.target"
+          "getty.target"
+        ] ++ map (vt: "kmsconvt@${vt}.service") extraVts;
+        before = [
+          "systemd-poweroff.service"
+          "systemd-reboot.service"
+          "systemd-halt.service"
+          "systemd-kexec.service"
+        ];
+        unitConfig = {
+          DefaultDependencies = false;
+          ConditionPathExists = "/dev/dri";
+        };
+        serviceConfig = {
+          Type = "oneshot";
+          ExecStart = bgrtShutdownCommand;
+          TimeoutStartSec = "4s";
+        };
+      };
+    })
+
+    # --------------------------------------------------------------------------
+    # 6. Smooth KDE Plasma 6 Handoff (Disable jarring black-gear KSplash)
     # --------------------------------------------------------------------------
     (mkIf config.services.desktopManager.plasma6.enable {
       environment.etc."xdg/ksplashrc".text = ''
@@ -451,7 +464,7 @@ in
     })
 
     # --------------------------------------------------------------------------
-    # 6. Early Stage Startup (`Type=simple` instead of `Type=idle` + quiet console)
+    # 7. Early Stage Startup (`Type=simple` instead of `Type=idle` + quiet console)
     # --------------------------------------------------------------------------
     (mkIf cfg.quietBoot {
       systemd.services.greetd.serviceConfig.Type = mkForce "simple";

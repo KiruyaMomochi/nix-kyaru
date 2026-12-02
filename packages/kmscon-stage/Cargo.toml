@@ -1,0 +1,23 @@
+[package]
+name = "kmscon-stage"
+version = "0.2.0"
+edition = "2021"
+description = "Unified kmscon boot river, reactive braille stage, greetd/PAM login, and DRM BGRT Bezier dissolve"
+license = "MIT"
+
+[lib]
+name = "kmscon_stage"
+path = "src/lib.rs"
+
+[[bin]]
+name = "kmscon-stage"
+path = "src/bin/kmscon_stage.rs"
+
+[[bin]]
+name = "bgrt-dissolve"
+path = "src/bin/bgrt_dissolve.rs"
+
+[dependencies]
+libc = "0.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
