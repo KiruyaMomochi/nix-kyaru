@@ -71,9 +71,12 @@
 
   # Default auto font size picks 40px on the 2880x1620 15.6" panel; 24px (~260x67) fits better.
   # Split DPU + Adreno KMSRO loses GL glyph textures across VT switches, so use drm2d/bbulk.
+  # Disable kmscon's 600s DPMS off timer: bare DRM DPMS toggle without full s2idle suspend
+  # trips msm_dpu ctl1 reset / vblank timeout (solid #0000FF hardware test screen).
   services.kmscon.config = {
     font-size = 24;
     hwaccel = false;
+    dpms-timeout = 0;
   };
 
   users.users.kyaru.uid = 1000;
