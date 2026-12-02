@@ -2384,27 +2384,43 @@ impl KmsconStageApp {
 
         let mut leftover = String::new();
         let mut raw_bytes: Vec<u8> = Vec::with_capacity(1024);
+        let mut painted_once = false;
 
         while !self.stop && !GOT_SIGTERM.load(Ordering::SeqCst) {
             if GOT_SIGWINCH.swap(false, Ordering::SeqCst) {
                 self.handle_sigwinch();
+                painted_once = false;
             }
 
             if let Some(obs) = &mut observer {
                 let (maybe_snap, maybe_lock) = obs.poll_events();
                 if let Some(locked) = maybe_lock {
                     self.set_lock_mode(locked);
+                    painted_once = false;
                 }
                 if let Some(snap) = maybe_snap {
                     self.apply_boot_snapshot(&snap);
                 }
             }
 
-            let frame = self.render_frame(None);
-            if !frame.is_empty() {
-                write_all_fd(self.out_fd, &frame);
+            let vt_fg = is_vt_active_on_console(&self.vt_name);
+            if vt_fg && !self.was_vt_foreground {
+                let _ = self.request_constellation_probe(monotonic_sec(), 3.0);
             }
-            self.signal_bgrt_handoff_once();
+            self.was_vt_foreground = vt_fg;
+
+            // Paint at least one frame so VT switch lands on a pre-drawn canvas,
+            // then hibernate at 0% CPU whenever this VT is in the background.
+            if vt_fg || !painted_once {
+                let frame = self.render_frame(None);
+                if !frame.is_empty() {
+                    write_all_fd(self.out_fd, &frame);
+                }
+                painted_once = true;
+            }
+            if vt_fg {
+                self.signal_bgrt_handoff_once();
+            }
 
             let mut pfds = [
                 libc::pollfd {
@@ -2419,7 +2435,8 @@ impl KmsconStageApp {
                 },
             ];
             let nfds = if pfds[1].fd >= 0 { 2 } else { 1 };
-            let prc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, 33) };
+            let poll_ms = if vt_fg { 33 } else { 350 };
+            let prc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, poll_ms) };
             if prc <= 0 {
                 continue;
             }
