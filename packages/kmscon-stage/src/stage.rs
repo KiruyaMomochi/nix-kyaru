@@ -1490,7 +1490,7 @@ impl KmsconStageApp {
                         suffix.push_str(&format!(" {pct}%"));
                     }
                     if let Some(vtag) = star.via.and_then(PeerVia::short_tag) {
-                        suffix.push_str(&format!(" · {vtag}"));
+                        suffix.push_str(&format!("  {vtag}"));
                     }
                     if !suffix.is_empty() {
                         let suf_col = txt_col + name_w;

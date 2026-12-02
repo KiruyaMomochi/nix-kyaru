@@ -843,10 +843,11 @@ wlan0\t005CA8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0
         assert!(app.companion_stars[0].online);
         assert_eq!(app.companion_stars[0].battery_pct, Some(84));
 
-        // Render while whisper is active -> must contain companion label & battery
+        // Render while whisper is active -> must contain companion label & battery, zero middle dots
         let rendered = String::from_utf8(app.render_frame(Some(t_base + 1.2))).unwrap();
         assert!(rendered.contains("プラナ"));
         assert!(rendered.contains("84%"));
+        assert!(!rendered.contains('·'));
 
         // Tapping top-right status toggles whisper without opening soft keyboard
         app.touch_kbd_open = false;
