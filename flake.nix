@@ -72,6 +72,7 @@
       systems = import systems;
       debug = true;
       imports = [
+        ./flake-parts/ci.nix
         ./flake-parts/default.nix
         ./flake-parts/devShells.nix
         ./flake-parts/homeConfigurations.nix

@@ -6,9 +6,18 @@ on:
   push:
     branches: [main]
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   check:
     runs-on: ubuntu-latest
+    outputs:
+      packages: ${{ steps.plan.outputs.packages }}
+      kernels: ${{ steps.plan.outputs.kernels }}
+      main: ${{ steps.plan.outputs.main }}
+      after_kernels: ${{ steps.plan.outputs.after_kernels }}
     steps:
       - uses: actions/checkout@v4
       - name: Free Disk Space
@@ -27,7 +36,8 @@ jobs:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
           attic_token: ${{ secrets.ATTIC_TOKEN }}
           attic_endpoint: ${{ secrets.ATTIC_ENDPOINT }}
-      - name: Check Flake
+      - name: Check Flake & Export Matrix
+        id: plan
         run: |
           # Full `nix flake check` fails due to fenix IFD (needs to build
           # rust-nightly manifest before it can eval). Instead verify that
@@ -37,19 +47,22 @@ jobs:
           nix eval .#packages.x86_64-linux --apply 'builtins.attrNames' --json
           nix eval .#packages.aarch64-linux --apply 'builtins.attrNames' --json
 
+          echo "packages=$(nix eval .#ciMatrix.packages --json)" >> "$GITHUB_OUTPUT"
+          echo "kernels=$(nix eval .#ciMatrix.kernels --json)" >> "$GITHUB_OUTPUT"
+          echo "main=$(nix eval .#ciMatrix.main --json)" >> "$GITHUB_OUTPUT"
+          echo "after_kernels=$(nix eval .#ciMatrix.afterKernels --json)" >> "$GITHUB_OUTPUT"
+
   build-packages:
-    runs-on: ubuntu-latest
+    name: Build (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
     needs: check
     strategy:
       fail-fast: false
-      matrix:
-        package:
-          - caddy-naive
-          - vlmcsd
-          - hermes-agent
+      matrix: ${{ fromJson(needs.check.outputs.packages) }}
     steps:
       - uses: actions/checkout@v4
       - name: Free Disk Space
+        if: matrix.free_disk
         uses: jlumbroso/free-disk-space@main
         with:
           tool-cache: true
@@ -65,25 +78,38 @@ jobs:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
           attic_token: ${{ secrets.ATTIC_TOKEN }}
           attic_endpoint: ${{ secrets.ATTIC_ENDPOINT }}
-      - name: Build ${{ matrix.package }}
-        run: nix build .#${{ matrix.package }} --no-link --print-out-paths -L
+      - name: Build ${{ matrix.name }}
+        run: nix build '.#${{ matrix.attr }}' --no-link --print-out-paths -L
 
-  build-hosts:
-    runs-on: ubuntu-latest
+  build-kernels:
+    name: Build (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
     needs: check
     strategy:
       fail-fast: false
-      matrix:
-        host:
-          - caon
-          - sarendia-orphanage
-          - dragons-nest
-          - twinkle-wish
-          - mercurius-foundation
-          - forester
+      matrix: ${{ fromJson(needs.check.outputs.kernels) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup Nix with Cache
+        uses: ./.github/actions/setup-nix
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+          attic_token: ${{ secrets.ATTIC_TOKEN }}
+          attic_endpoint: ${{ secrets.ATTIC_ENDPOINT }}
+      - name: Build ${{ matrix.name }}
+        run: nix build '.#${{ matrix.attr }}' --no-link --print-out-paths -L
+
+  build:
+    name: Build (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    needs: [check, build-packages]
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.check.outputs.main) }}
     steps:
       - uses: actions/checkout@v4
       - name: Free Disk Space
+        if: matrix.free_disk
         uses: jlumbroso/free-disk-space@main
         with:
           tool-cache: true
@@ -99,46 +125,16 @@ jobs:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
           attic_token: ${{ secrets.ATTIC_TOKEN }}
           attic_endpoint: ${{ secrets.ATTIC_ENDPOINT }}
-      - name: Build ${{ matrix.host }}
-        run: nix build .#nixosConfigurations.${{ matrix.host }}.config.system.build.toplevel --no-link -L
+      - name: Build ${{ matrix.name }}
+        run: nix build '.#${{ matrix.attr }}' --no-link -L
 
-  build-home:
-    runs-on: ubuntu-latest
-    needs: check
-    steps:
-      - uses: actions/checkout@v4
-      - name: Free Disk Space
-        uses: jlumbroso/free-disk-space@main
-        with:
-          tool-cache: true
-          android: true
-          dotnet: true
-          haskell: true
-          large-packages: true
-          docker-images: true
-          swap-storage: true
-      - name: Setup Nix with Cache
-        uses: ./.github/actions/setup-nix
-        with:
-          github_access_token: ${{ secrets.GITHUB_TOKEN }}
-          attic_token: ${{ secrets.ATTIC_TOKEN }}
-          attic_endpoint: ${{ secrets.ATTIC_ENDPOINT }}
-      - name: Build Home Configuration
-        run: nix build .#homeConfigurations.kyaru.activationPackage --no-link -L
-
-  build-arm64-kernels:
-    runs-on: ubuntu-24.04-arm
-    needs: check
+  build-after-kernels:
+    name: Build (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    needs: [check, build-packages, build-kernels]
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - name: lucent-base
-            attr: nixosConfigurations.lucent-academy.config.boot.kernelPackages.kernel
-          - name: lucent-cxsd
-            attr: nixosConfigurations.lucent-academy.config.specialisation.cxsd.configuration.boot.kernelPackages.kernel
-          - name: lucent-el2-cxsd
-            attr: nixosConfigurations.lucent-academy.config.specialisation.el2-cxsd.configuration.boot.kernelPackages.kernel
+      matrix: ${{ fromJson(needs.check.outputs.after_kernels) }}
     steps:
       - uses: actions/checkout@v4
       - name: Setup Nix with Cache
@@ -147,21 +143,5 @@ jobs:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
           attic_token: ${{ secrets.ATTIC_TOKEN }}
           attic_endpoint: ${{ secrets.ATTIC_ENDPOINT }}
-      - name: Build Kernel (${{ matrix.name }})
-        run: nix build .#${{ matrix.attr }} --no-link --print-out-paths -L
-
-  build-arm64-hosts:
-    runs-on: ubuntu-24.04-arm
-    needs: [check, build-arm64-kernels]
-    steps:
-      - uses: actions/checkout@v4
-      - name: Setup Nix with Cache
-        uses: ./.github/actions/setup-nix
-        with:
-          github_access_token: ${{ secrets.GITHUB_TOKEN }}
-          attic_token: ${{ secrets.ATTIC_TOKEN }}
-          attic_endpoint: ${{ secrets.ATTIC_ENDPOINT }}
-      - name: Build lucent-academy & Home
-        run: |
-          nix build .#nixosConfigurations.lucent-academy.config.system.build.toplevel --no-link -L
-          nix build '.#homeConfigurations."kyaru@lucent-academy".activationPackage' --no-link -L
+      - name: Build ${{ matrix.name }}
+        run: nix build '.#${{ matrix.attr }}' --no-link -L
