@@ -529,12 +529,36 @@ mod tests {
         let target = load_wayland_desktop_session(&desktop, Some("hyprland"), None).unwrap();
         assert!(target.env.contains(&"XDG_SESSION_TYPE=wayland".to_string()));
         assert!(target.env.contains(&"XDG_CURRENT_DESKTOP=Hyprland".to_string()));
-        assert_eq!(target.cmd.first().map(|s| s.as_str()), Some("/bin/sh"));
+        assert!(target.cmd.iter().any(|s| s == "hyprland.desktop"));
         assert!(
-            target.cmd.iter().any(|s| s.contains("systemd-cat -t wayland-session")),
-            "Wayland session must redirect stdout/stderr via systemd-cat/dev-null"
+            target.cmd.first().map(|s| s.ends_with("systemd-cat")).unwrap_or(false)
+                || target.cmd.iter().any(|s| s == ">/dev/null"),
+            "Wayland session must redirect stdout/stderr via systemd-cat or /dev/null: {:?}",
+            target.cmd
         );
-        assert_eq!(target.cmd.last().map(|s| s.as_str()), Some("hyprland.desktop"));
+
+        // Verify greetd's unquoted `cmd.join(" ")` inside `/bin/sh -c "exec ..."` parses cleanly
+        for cmd in [
+            crate::greetd::wrap_wayland_quiet_cmd_with(
+                vec![
+                    "/nix/store/x/plasma-dbus-run-session-if-needed".to_string(),
+                    "/nix/store/x/startplasma-wayland".to_string(),
+                    "arg with space & 'quote'".to_string(),
+                ],
+                Some("/run/current-system/sw/bin/systemd-cat"),
+            ),
+            crate::greetd::wrap_wayland_quiet_cmd_with(
+                vec!["/nix/store/x/startplasma-wayland".to_string()],
+                None,
+            ),
+        ] {
+            let joined = format!("exec {}", cmd.join(" "));
+            let status = std::process::Command::new("/bin/sh")
+                .args(["-n", "-c", &joined])
+                .status()
+                .expect("spawn /bin/sh -n");
+            assert!(status.success(), "greetd shell command failed syntax check: {joined}");
+        }
 
         let sock_path = tmp.path().join("greetd.sock");
         let listener = UnixListener::bind(&sock_path).unwrap();

@@ -102,17 +102,70 @@ pub fn tokenize_desktop_exec(exec_value: &str) -> Vec<String> {
     cleaned
 }
 
+const SYSTEMD_CAT_PATH: &str = "/run/current-system/sw/bin/systemd-cat";
+
+pub fn shell_quote_arg(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg.bytes().all(|b| {
+            matches!(
+                b,
+                b'A'..=b'Z'
+                    | b'a'..=b'z'
+                    | b'0'..=b'9'
+                    | b'_'
+                    | b'@'
+                    | b'%'
+                    | b'+'
+                    | b'='
+                    | b':'
+                    | b','
+                    | b'.'
+                    | b'/'
+                    | b'-'
+            )
+        })
+    {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('\'');
+    for ch in arg.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// greetd joins `start_session.cmd` with single spaces and runs `/bin/sh -c "...; exec <joined>"`
+/// without quoting elements. Keep every token shell-safe and avoid nested `sh -c`.
+pub fn wrap_wayland_quiet_cmd_with(raw_cmd: Vec<String>, systemd_cat: Option<&str>) -> Vec<String> {
+    let quoted: Vec<String> = raw_cmd.iter().map(|a| shell_quote_arg(a)).collect();
+    if let Some(cat) = systemd_cat {
+        let mut wrapped = Vec::with_capacity(4 + quoted.len());
+        wrapped.push(shell_quote_arg(cat));
+        wrapped.push("-t".to_string());
+        wrapped.push("wayland-session".to_string());
+        wrapped.push("--".to_string());
+        wrapped.extend(quoted);
+        wrapped
+    } else {
+        let mut wrapped = Vec::with_capacity(quoted.len() + 2);
+        wrapped.extend(quoted);
+        wrapped.push(">/dev/null".to_string());
+        wrapped.push("2>&1".to_string());
+        wrapped
+    }
+}
+
 pub fn wrap_wayland_quiet_cmd(raw_cmd: Vec<String>) -> Vec<String> {
-    let mut wrapped = Vec::with_capacity(4 + raw_cmd.len());
-    wrapped.push("/bin/sh".to_string());
-    wrapped.push("-c".to_string());
-    wrapped.push(
-        "if [ -x /run/current-system/sw/bin/systemd-cat ]; then exec /run/current-system/sw/bin/systemd-cat -t wayland-session -- \"$@\"; else exec \"$@\" >/dev/null 2>&1; fi"
-            .to_string(),
-    );
-    wrapped.push("sh".to_string());
-    wrapped.extend(raw_cmd);
-    wrapped
+    let cat = Path::new(SYSTEMD_CAT_PATH)
+        .exists()
+        .then_some(SYSTEMD_CAT_PATH);
+    wrap_wayland_quiet_cmd_with(raw_cmd, cat)
 }
 
 pub fn load_wayland_desktop_session(
