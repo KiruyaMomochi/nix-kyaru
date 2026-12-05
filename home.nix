@@ -98,6 +98,7 @@
       typst
       awscli2
       agent-browser
+      gemini-api-cli
       d2
       nushellPlugins.polars
     ])
