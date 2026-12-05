@@ -1,0 +1,132 @@
+--- a/internal/imageoutput/save_response.go
++++ b/internal/imageoutput/save_response.go
+@@ -11,6 +11,8 @@
+ 	"errors"
+ 	"fmt"
+ 	"io"
++	"net/http"
++	"net/url"
+ 	"os"
+ 	"path/filepath"
+ 	"strings"
+@@ -22,16 +24,19 @@
+ type responseImageItem struct {
+ 	RevisedPrompt string
+ 	Base64        string
++	URL           string
+ 	err           error
+ }
+ 
+ func (item *responseImageItem) UnmarshalJSON(raw []byte) error {
+ 	var decoded struct {
+ 		Base64        string          `json:"b64_json"`
++		URL           string          `json:"url"`
+ 		RevisedPrompt json.RawMessage `json:"revised_prompt"`
+ 	}
+ 	item.err = json.Unmarshal(raw, &decoded)
+ 	item.Base64 = decoded.Base64
++	item.URL = decoded.URL
+ 	_ = json.Unmarshal(decoded.RevisedPrompt, &item.RevisedPrompt)
+ 	return nil
+ }
+@@ -100,11 +105,17 @@
+ 			failures = append(failures, fmt.Errorf("read image %d: %w", i+1, responseJSONError{item.err}))
+ 			continue
+ 		}
+-		if item.Base64 == "" {
+-			failures = append(failures, fmt.Errorf("image %d has no base64 image data; URL responses cannot be saved", i+1))
++		var file SavedImage
++		var saveErr error
++		switch {
++		case item.Base64 != "":
++			file, saveErr = saveImage(ctx, item.Base64, directory, stem)
++		case item.URL != "":
++			file, saveErr = saveImageFromURL(ctx, item.URL, directory, stem)
++		default:
++			failures = append(failures, fmt.Errorf("image %d has no base64 or URL image data", i+1))
+ 			continue
+ 		}
+-		file, saveErr := saveImage(ctx, item.Base64, directory, stem)
+ 		if saveErr != nil {
+ 			failures = append(failures, fmt.Errorf("save image %d: %w", i+1, saveErr))
+ 			if errors.Is(saveErr, context.Canceled) || errors.Is(saveErr, context.DeadlineExceeded) {
+@@ -118,6 +129,79 @@
+ 	return saved, errors.Join(failures...)
+ }
+ 
++const maxRemoteImageBytes = 64 << 20
++
++func saveImageFromURL(ctx context.Context, rawURL, directory, stem string) (saved SavedImage, err error) {
++	parsed, parseErr := url.Parse(rawURL)
++	if parseErr != nil || !strings.EqualFold(parsed.Scheme, "https") || parsed.Host == "" {
++		return saved, errors.New("unsupported image URL")
++	}
++	req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
++	if reqErr != nil {
++		return saved, errors.New("invalid image URL")
++	}
++	client := &http.Client{Timeout: 60 * time.Second}
++	resp, doErr := client.Do(req)
++	if doErr != nil {
++		if ctxErr := ctx.Err(); ctxErr != nil {
++			return saved, ctxErr
++		}
++		return saved, errors.New("download image URL failed")
++	}
++	defer resp.Body.Close()
++	if resp.StatusCode != http.StatusOK {
++		return saved, fmt.Errorf("download image URL: HTTP %d", resp.StatusCode)
++	}
++	limited := &io.LimitedReader{R: contextReader{ctx, resp.Body}, N: maxRemoteImageBytes + 1}
++	var peek [4096]byte
++	n, readErr := io.ReadFull(limited, peek[:])
++	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
++		return saved, fmt.Errorf("read remote image: %w", readErr)
++	}
++	extension := imageExtension(peek[:n])
++	if extension == "" && hasSVGRoot(bytes.NewReader(peek[:n])) {
++		extension = ".svg"
++	}
++	if err := ctx.Err(); err != nil {
++		return saved, err
++	}
++	if extension == "" {
++		return saved, errors.New("unsupported image data; expected PNG, JPEG, WebP, GIF, or SVG")
++	}
++	file, err := createImageFile(ctx, directory, stem, extension)
++	if err != nil {
++		return saved, err
++	}
++	defer func() {
++		info, statErr := file.Stat()
++		if closeErr := file.Close(); closeErr != nil {
++			err = errors.Join(err, imagePathError("close image file", file.Name(), closeErr))
++		}
++		if err != nil {
++			if statErr != nil {
++				err = errors.Join(err, imagePathError("inspect incomplete image file", file.Name(), statErr))
++			} else if removeErr := removeOwnedFile(file.Name(), info); removeErr != nil {
++				err = errors.Join(err, imagePathError("remove incomplete image file", file.Name(), removeErr))
++			}
++			saved = SavedImage{}
++		}
++	}()
++	digest := sha256.New()
++	writer := io.MultiWriter(file, digest)
++	if _, err := writer.Write(peek[:n]); err != nil {
++		return saved, imagePathError("write image file", file.Name(), err)
++	}
++	if _, err := io.Copy(writer, limited); err != nil {
++		return saved, imagePathError("write image file", file.Name(), err)
++	}
++	if limited.N == 0 {
++		return saved, errors.New("remote image exceeds 64 MiB limit")
++	}
++	saved.Path = file.Name()
++	copy(saved.SHA256[:], digest.Sum(nil))
++	return saved, ctx.Err()
++}
++
+ func saveImage(ctx context.Context, encoded, directory, stem string) (saved SavedImage, err error) {
+ 	reader := contextReader{ctx, base64.NewDecoder(base64.StdEncoding.Strict(), strings.NewReader(encoded))}
+ 	var header [16]byte

@@ -99,6 +99,7 @@
       awscli2
       agent-browser
       gemini-api-cli
+      openai-cli
       d2
       nushellPlugins.polars
     ])
