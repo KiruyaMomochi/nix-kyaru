@@ -183,14 +183,17 @@
   };
 
   programs.ssh = {
-    enable = lib.mkDefault false;
+    enable = true;
     enableDefaultConfig = false;
     includes = [ "~/.ssh/config.d/*" ];
     settings = {
       "github.com" = {
-        hostname = "ssh.github.com";
-        port = 443;
-        user = "git";
+        HostName = "ssh.github.com";
+        Port = 443;
+        User = "git";
+      };
+      "*" = {
+        AddKeysToAgent = "8h";
       };
     };
   };
