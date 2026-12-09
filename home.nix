@@ -88,10 +88,6 @@
 
       # ai
       mods
-      (writeShellScriptBin "opencode" (builtins.readFile ./scripts/opencode-wrapper.sh))
-      (writeShellScriptBin "claude" (builtins.readFile ./scripts/claude-wrapper.sh))
-      (writeShellScriptBin "pi" (builtins.readFile ./scripts/pi-wrapper.sh))
-      (writeShellScriptBin "agy" (builtins.readFile ./scripts/agy-wrapper.sh))
     ])
     ++ lib.optionals (!config.programs.kyaru.mobile.enable) (with pkgs; [
       pciutils
@@ -249,13 +245,6 @@
     ssh = "fish";
     scp = "fish";
     rsync = "fish";
-  };
-  home.sessionVariables = {
-    # https://github.com/anomalyco/opencode/blob/dev/packages/opencode/src/flag/flag.ts
-    OPENCODE_ENABLE_EXPERIMENTAL_MODELS = "1";
-    OPENCODE_EXPERIMENTAL = "1";
-    OPENCODE_ENABLE_EXA = "1";
-    PI_CACHE_RETENTION = "long";
   };
 
   programs.nushell = {
