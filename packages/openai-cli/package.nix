@@ -6,13 +6,13 @@
 }:
 buildGoModule rec {
   pname = "openai-cli";
-  version = "1.61.0";
+  version = "1.64.0";
 
   src = fetchFromGitHub {
     owner = "openai";
     repo = "openai-cli";
     tag = "v${version}";
-    hash = "sha256-4YaaLmjYxN2dQBs1CyfZPvbHiRFA65s64+Hoky6cPXg=";
+    hash = "sha256-VdkFuh8Bifx7+q1dcy0jvY/ID/93B05JJud10Q/1ZOY=";
   };
 
   patches = [
@@ -21,7 +21,7 @@ buildGoModule rec {
     ./allow-https-url-save.patch
   ];
 
-  vendorHash = "sha256-mD4TvXpQ4Q75jt8NUQtlNovZI1XwkqZbqVcaQbTU5tQ=";
+  vendorHash = "sha256-2NJ5Zp4dOhJk43ZJp40+RXevU62RIYhvVWYlDDaJdzI=";
 
   subPackages = [ "cmd/openai" ];
   env.CGO_ENABLED = 0;

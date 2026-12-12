@@ -40,12 +40,12 @@ buildGoModule (
   in
   {
     pname = "info8fcc-greptimedb-datasource";
-    version = "3.0.4";
+    version = "3.1.0";
     src = fetchFromGitHub {
       owner = "GreptimeTeam";
       repo = "greptimedb-grafana-datasource";
       rev = "v${finalAttrs.version}";
-      hash = "sha256-esJIbydSg1py05NihGB6r0uK128guNeZSKiBJ3JuG8Q=";
+      hash = "sha256-38gTU42YBP4KJ4CLGAJc7cfOZ1+GP+3ojVmImkPM5Ek=";
     };
     nativeBuildInputs = [
       mage

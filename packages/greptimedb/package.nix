@@ -48,24 +48,24 @@ let
     hash = "sha256-rUf1jE/StIwWPaqiXyzU4rM7fXu4t5VgKNfIaq3M0V0=";
   };
 
-  dashboardVersion = "v0.14.6";
+  dashboardVersion = "v0.14.7";
   dashboardAssets = fetchurl {
     url = "https://github.com/GreptimeTeam/dashboard/releases/download/${dashboardVersion}/build.tar.gz";
-    hash = "sha256-UGMCHRVzsL1rFfP9MOf2hRrb3W4bKimVh2z9vMoS07k=";
+    hash = "sha256-gphpBsKAGIzoh29C/MfcYB2o/OyGxW4KJAcrb0MzoxA=";
   };
 in
 rustPlatform.buildRustPackage (finalAttrs: {
   pname = "greptimedb";
-  version = "1.3.1";
+  version = "1.3.2";
 
   src = fetchFromGitHub {
     owner = "GreptimeTeam";
     repo = "greptimedb";
     rev = "v${finalAttrs.version}";
-    hash = "sha256-cMQOqtNiCxbr44lf4zELR6qEBOPm1mCrgaQqarSCCP8=";
+    hash = "sha256-ugszQP1xHO0BDZkr1uSc3nCI3oFwTlZPe+Wtyd5uicc=";
   };
 
-  cargoHash = "sha256-qtvPTEWWdCn2WnDZZQQv2FMmySH0pPXWpTBjak1JPQI=";
+  cargoHash = "sha256-1yFgcILIwECoCsx5lJHrfa5vnUeBjYKeZ86wYrPb140=";
 
   nativeBuildInputs = [
     pkg-config

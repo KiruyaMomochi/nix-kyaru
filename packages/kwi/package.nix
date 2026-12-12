@@ -3,30 +3,23 @@
 , fetchFromGitLab
 , cmake
 , pkg-config
-, ghostty
 , libghostty-vt
-, zig_0_17
 , kdePackages
 }:
 let
-  # nixpkgs' libghostty-vt is pinned to a pre-1.4 commit that lacks the
-  # search/image/animation APIs Kwi checks for; build it from ghostty's 1.4 tree.
-  ghostty-vt = (libghostty-vt.override { zig_0_16 = zig_0_17; }).overrideAttrs (old: {
-    version = ghostty.version;
-    src = ghostty.src;
-    deps = ghostty.deps;
-  });
+  # nixpkgs now provides the released libghostty-vt with Kwi's required APIs.
+  ghostty-vt = libghostty-vt;
 in
 stdenv.mkDerivation {
   pname = "kwi";
-  version = "0.1.0-unstable-2026-11-06";
+  version = "0.2.0";
 
   src = fetchFromGitLab {
     domain = "invent.kde.org";
     owner = "utilities";
     repo = "kwi";
-    rev = "61e6e7f78a78c9fa59e86b8c5d583588792dd5ee";
-    hash = "sha256-hAIJsTmqe0EIOPyQFT8ukim4SCBpXITyEH2r6z7rRbA=";
+    rev = "v0.2.0";
+    hash = "sha256-y6zvJAw4SMQjE5wA1DxdN0r5chM/904OmBvAnKQOZms=";
   };
 
   nativeBuildInputs = [
