@@ -1,6 +1,5 @@
 diff --git a/OvmfPkg/IntelGop/IntelGopDriver.inf b/OvmfPkg/IntelGop/IntelGopDriver.inf
 new file mode 100644
-index 0000000000..011620f0d2
 --- /dev/null
 +++ b/OvmfPkg/IntelGop/IntelGopDriver.inf
 @@ -0,0 +1,17 @@
@@ -22,28 +21,26 @@ index 0000000000..011620f0d2
 +[Binaries.X64]
 +  PE32|IntelGopDriver.efi|*
 diff --git a/OvmfPkg/OvmfPkgX64.dsc b/OvmfPkg/OvmfPkgX64.dsc
-index f2edd3bbc0..42f9ec62c9 100644
 --- a/OvmfPkg/OvmfPkgX64.dsc
 +++ b/OvmfPkg/OvmfPkgX64.dsc
-@@ -971,6 +971,8 @@
+@@ -1061,6 +1061,8 @@
  
    OvmfPkg/TdxDxe/TdxDxe.inf
  
 +  OvmfPkg/IntelGop/IntelGopDriver.inf
 +
+   OvmfPkg/Vbt/Vbt.inf
+ 
  !if $(SMM_REQUIRE) == TRUE
-   OvmfPkg/SmmAccess/SmmAccess2Dxe.inf
-   OvmfPkg/SmmControl2Dxe/SmmControl2Dxe.inf
 diff --git a/OvmfPkg/OvmfPkgX64.fdf b/OvmfPkg/OvmfPkgX64.fdf
-index fecb1fcfda..26840e4edf 100644
 --- a/OvmfPkg/OvmfPkgX64.fdf
 +++ b/OvmfPkg/OvmfPkgX64.fdf
-@@ -326,6 +326,8 @@ INF MdeModulePkg/Logo/LogoDxe.inf
+@@ -275,6 +275,8 @@
  
  INF OvmfPkg/TdxDxe/TdxDxe.inf
  
 +INF OvmfPkg/IntelGop/IntelGopDriver.inf
 +
- #
- # Network modules
+ INF RuleOverride=CSM OvmfPkg/Vbt/Vbt.inf
+ 
  #

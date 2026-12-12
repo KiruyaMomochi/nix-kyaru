@@ -1,6 +1,5 @@
 diff --git a/OvmfPkg/GvtGopDxe/Gop.c b/OvmfPkg/GvtGopDxe/Gop.c
 new file mode 100644
-index 0000000000..e56b1b7a66
 --- /dev/null
 +++ b/OvmfPkg/GvtGopDxe/Gop.c
 @@ -0,0 +1,329 @@
@@ -335,7 +334,6 @@ index 0000000000..e56b1b7a66
 +}
 diff --git a/OvmfPkg/GvtGopDxe/Gop.h b/OvmfPkg/GvtGopDxe/Gop.h
 new file mode 100644
-index 0000000000..b3e71e38dd
 --- /dev/null
 +++ b/OvmfPkg/GvtGopDxe/Gop.h
 @@ -0,0 +1,79 @@
@@ -420,7 +418,6 @@ index 0000000000..b3e71e38dd
 +#endif
 diff --git a/OvmfPkg/GvtGopDxe/GopDriver.c b/OvmfPkg/GvtGopDxe/GopDriver.c
 new file mode 100644
-index 0000000000..183ad336c5
 --- /dev/null
 +++ b/OvmfPkg/GvtGopDxe/GopDriver.c
 @@ -0,0 +1,328 @@
@@ -754,7 +751,6 @@ index 0000000000..183ad336c5
 +}
 diff --git a/OvmfPkg/GvtGopDxe/GvtGopDxe.inf b/OvmfPkg/GvtGopDxe/GvtGopDxe.inf
 new file mode 100644
-index 0000000000..4c5d9d7f6e
 --- /dev/null
 +++ b/OvmfPkg/GvtGopDxe/GvtGopDxe.inf
 @@ -0,0 +1,42 @@
@@ -802,7 +798,6 @@ index 0000000000..4c5d9d7f6e
 +  gEfiDevicePathProtocolGuid
 diff --git a/OvmfPkg/Include/Protocol/PlatformGopPolicy.h b/OvmfPkg/Include/Protocol/PlatformGopPolicy.h
 new file mode 100644
-index 0000000000..a17e112207
 --- /dev/null
 +++ b/OvmfPkg/Include/Protocol/PlatformGopPolicy.h
 @@ -0,0 +1,67 @@
@@ -874,10 +869,9 @@ index 0000000000..a17e112207
 +
 +#endif
 diff --git a/OvmfPkg/OvmfPkg.dec b/OvmfPkg/OvmfPkg.dec
-index fbc81e4c80..73b7a2d150 100644
 --- a/OvmfPkg/OvmfPkg.dec
 +++ b/OvmfPkg/OvmfPkg.dec
-@@ -185,6 +185,7 @@
+@@ -211,6 +211,7 @@
    gXenBusProtocolGuid                   = {0x3d3ca290, 0xb9a5, 0x11e3, {0xb7, 0x5d, 0xb8, 0xac, 0x6f, 0x7d, 0x65, 0xe6}}
    gXenIoProtocolGuid                    = {0x6efac84f, 0x0ab0, 0x4747, {0x81, 0xbe, 0x85, 0x55, 0x62, 0x59, 0x04, 0x49}}
    gIoMmuAbsentProtocolGuid              = {0xf8775d50, 0x8abd, 0x4adf, {0x92, 0xac, 0x85, 0x3e, 0x51, 0xf6, 0xc8, 0xdc}}
@@ -886,48 +880,38 @@ index fbc81e4c80..73b7a2d150 100644
    gOvmfSevMemoryAcceptanceProtocolGuid  = {0xc5a010fe, 0x38a7, 0x4531, {0x8a, 0x4a, 0x05, 0x00, 0xd2, 0xfd, 0x16, 0x49}}
    gQemuAcpiTableNotifyProtocolGuid      = {0x928939b2, 0x4235, 0x462f, {0x95, 0x80, 0xf6, 0xa2, 0xb2, 0xc2, 0x1a, 0x4f}}
 diff --git a/OvmfPkg/OvmfPkgX64.dsc b/OvmfPkg/OvmfPkgX64.dsc
-index bf4c7906c4..97ad84c2ad 100644
 --- a/OvmfPkg/OvmfPkgX64.dsc
 +++ b/OvmfPkg/OvmfPkgX64.dsc
-@@ -865,6 +865,7 @@
+@@ -955,9 +955,11 @@
    OvmfPkg/VirtioPciDeviceDxe/VirtioPciDeviceDxe.inf
    OvmfPkg/Virtio10Dxe/Virtio10.inf
    OvmfPkg/VirtioBlkDxe/VirtioBlk.inf
 +  OvmfPkg/GvtGopDxe/GvtGopDxe.inf
    OvmfPkg/VirtioScsiDxe/VirtioScsi.inf
-   OvmfPkg/VirtioRngDxe/VirtioRng.inf
    OvmfPkg/VirtioSerialDxe/VirtioSerial.inf
-@@ -877,6 +878,7 @@
- !if $(LSI_SCSI_ENABLE) == TRUE
-   OvmfPkg/LsiScsiDxe/LsiScsiDxe.inf
- !endif
+   OvmfPkg/VirtioInputDxe/VirtioInput.inf
 +  OvmfPkg/PlatformGopPolicy/PlatformGopPolicy.inf
    MdeModulePkg/Universal/WatchdogTimerDxe/WatchdogTimer.inf
+   MdeModulePkg/Universal/TimestampDxe/TimestampDxe.inf
    MdeModulePkg/Universal/MonotonicCounterRuntimeDxe/MonotonicCounterRuntimeDxe.inf
-   MdeModulePkg/Universal/CapsuleRuntimeDxe/CapsuleRuntimeDxe.inf
 diff --git a/OvmfPkg/OvmfPkgX64.fdf b/OvmfPkg/OvmfPkgX64.fdf
-index f47ab1727e..4f5e562753 100644
 --- a/OvmfPkg/OvmfPkgX64.fdf
 +++ b/OvmfPkg/OvmfPkgX64.fdf
-@@ -257,6 +257,7 @@ INF  PcAtChipsetPkg/PcatRealTimeClockRuntimeDxe/PcatRealTimeClockRuntimeDxe.inf
+@@ -212,9 +212,12 @@
  INF  OvmfPkg/VirtioPciDeviceDxe/VirtioPciDeviceDxe.inf
  INF  OvmfPkg/Virtio10Dxe/Virtio10.inf
  INF  OvmfPkg/VirtioBlkDxe/VirtioBlk.inf
 +INF  OvmfPkg/GvtGopDxe/GvtGopDxe.inf
  INF  OvmfPkg/VirtioScsiDxe/VirtioScsi.inf
- INF  OvmfPkg/VirtioRngDxe/VirtioRng.inf
  INF  OvmfPkg/VirtioSerialDxe/VirtioSerial.inf
-@@ -269,6 +270,7 @@ INF  OvmfPkg/MptScsiDxe/MptScsiDxe.inf
- !if $(LSI_SCSI_ENABLE) == TRUE
- INF  OvmfPkg/LsiScsiDxe/LsiScsiDxe.inf
- !endif
+ INF  OvmfPkg/VirtioInputDxe/VirtioInput.inf
++
 +INF  OvmfPkg/PlatformGopPolicy/PlatformGopPolicy.inf
  
  !if $(SECURE_BOOT_ENABLE) == TRUE
    INF  SecurityPkg/VariableAuthenticated/SecureBootConfigDxe/SecureBootConfigDxe.inf
 diff --git a/OvmfPkg/PlatformGopPolicy/IgdOpRegion.h b/OvmfPkg/PlatformGopPolicy/IgdOpRegion.h
 new file mode 100644
-index 0000000000..cd924d3416
 --- /dev/null
 +++ b/OvmfPkg/PlatformGopPolicy/IgdOpRegion.h
 @@ -0,0 +1,179 @@
@@ -1112,7 +1096,6 @@ index 0000000000..cd924d3416
 +#endif
 diff --git a/OvmfPkg/PlatformGopPolicy/PlatformGopPolicy.c b/OvmfPkg/PlatformGopPolicy/PlatformGopPolicy.c
 new file mode 100644
-index 0000000000..7dfb1f382b
 --- /dev/null
 +++ b/OvmfPkg/PlatformGopPolicy/PlatformGopPolicy.c
 @@ -0,0 +1,223 @@
@@ -1341,7 +1324,6 @@ index 0000000000..7dfb1f382b
 +}
 diff --git a/OvmfPkg/PlatformGopPolicy/PlatformGopPolicy.inf b/OvmfPkg/PlatformGopPolicy/PlatformGopPolicy.inf
 new file mode 100644
-index 0000000000..c3423a3388
 --- /dev/null
 +++ b/OvmfPkg/PlatformGopPolicy/PlatformGopPolicy.inf
 @@ -0,0 +1,50 @@

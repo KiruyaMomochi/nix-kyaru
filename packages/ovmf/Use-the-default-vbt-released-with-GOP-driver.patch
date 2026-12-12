@@ -1,8 +1,7 @@
 diff --git a/OvmfPkg/OvmfPkgX64.dsc b/OvmfPkg/OvmfPkgX64.dsc
-index bf4c7906c4..7cecbb07c4 100644
 --- a/OvmfPkg/OvmfPkgX64.dsc
 +++ b/OvmfPkg/OvmfPkgX64.dsc
-@@ -1013,6 +1013,8 @@
+@@ -1061,6 +1061,8 @@
  
    OvmfPkg/TdxDxe/TdxDxe.inf
  
@@ -12,19 +11,18 @@ index bf4c7906c4..7cecbb07c4 100644
    OvmfPkg/SmmAccess/SmmAccess2Dxe.inf
    OvmfPkg/SmmControl2Dxe/SmmControl2Dxe.inf
 diff --git a/OvmfPkg/OvmfPkgX64.fdf b/OvmfPkg/OvmfPkgX64.fdf
-index f47ab1727e..cb38788f9c 100644
 --- a/OvmfPkg/OvmfPkgX64.fdf
 +++ b/OvmfPkg/OvmfPkgX64.fdf
-@@ -332,6 +332,8 @@ INF MdeModulePkg/Logo/LogoDxe.inf
+@@ -275,6 +275,8 @@
  
  INF OvmfPkg/TdxDxe/TdxDxe.inf
  
-+INF  RuleOverride=CSM OvmfPkg/Vbt/Vbt.inf
++INF RuleOverride=CSM OvmfPkg/Vbt/Vbt.inf
 +
  #
- # Network modules
+ # Hash2 Protocol producer
  #
-@@ -516,6 +518,17 @@ FILE FV_IMAGE = 9E21FD93-9C72-4c15-8C4B-E77F1DB2D792 {
+@@ -509,6 +511,17 @@
      VERSION   STRING="$(INF_VERSION)" Optional BUILD_NUM=$(BUILD_NUMBER)
    }
  
@@ -39,12 +37,11 @@ index f47ab1727e..cb38788f9c 100644
 +    RAW BIN                |.bin
 +  }
 +
- [Rule.Common.SEC.RESET_VECTOR]
+ [Rule.Common.USER_DEFINED.RESET_VECTOR]
    FILE RAW = $(NAMED_GUID) {
      RAW BIN   Align = 16   |.bin
 diff --git a/OvmfPkg/Vbt/Vbt.inf b/OvmfPkg/Vbt/Vbt.inf
 new file mode 100644
-index 0000000000..daac31d7ad
 --- /dev/null
 +++ b/OvmfPkg/Vbt/Vbt.inf
 @@ -0,0 +1,17 @@

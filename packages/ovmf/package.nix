@@ -1,38 +1,30 @@
-{ OVMFFull
-, OVMF
-, edk2
-}:
+{ OVMF }:
 let
-  edk2Patched =
-    let
-      # https://projectacrn.github.io/latest/tutorials/gpu-passthru.html
-      # Insert Gop into Components of dsc and FV.DXEFV of fdf
-      intelGopPatches = [
-        # https://projectacrn.github.io/latest/_static/downloads/Use-the-default-vbt-released-with-GOP-driver.patch
-        ./Use-the-default-vbt-released-with-GOP-driver.patch
-        # https://projectacrn.github.io/latest/_static/downloads/Integrate-IntelGopDriver-into-OVMF.patch
-        ./Integrate-IntelGopDriver-into-OVMF.patch
-        # https://wiki.archlinux.org/title/Intel_GVT-g#Using_DMA-BUF_with_UEFI/OVMF
-        ./OvmfPkg-add-IgdAssignmentDxe.patch
-        # Mainly https://github.com/tianocore/edk2/compare/master...johnmave126:edk2:intel-gop-patch
-        ./acrn-edk2-gop.patch
-      ];
-    in
-    edk2.overrideAttrs (oldAttrs: newAttrs: {
-      patches = oldAttrs.patches ++ intelGopPatches;
-      postPatch = (oldAttrs.postPatch or "") + ''
-        # Add Intel EFI
-        cp ${./IntelGopDriver.efi} OvmfPkg/IntelGop/IntelGopDriver.efi
-        cp ${./Vbt.bin} OvmfPkg/Vbt/Vbt.bin
-      '';
-    });
+  intelGopPatches = [
+    ./Use-the-default-vbt-released-with-GOP-driver.patch
+    ./Integrate-IntelGopDriver-into-OVMF.patch
+    ./OvmfPkg-add-IgdAssignmentDxe.patch
+    ./acrn-edk2-gop.patch
+  ];
 in
-(OVMFFull.override {
-  OVMF = OVMF.override {
-    edk2 = edk2Patched;
-    # Disable systemManagementModeRequired as legacy gvt-d require i440fx
-    # However, i440fx does not support SMM
-    # This may affect S3 suspend, but it's not a big issue for our virtual environment
-    systemManagementModeRequired = false;
-  };
+(OVMF.override {
+  # Keep OVMFFull's network/TPM features, but not its Secure Boot defaults.
+  httpSupport = true;
+  tpmSupport = true;
+  tlsSupport = true;
+  fdSize4MB = true;
+  # Legacy IGD assignment uses i440fx without SMM. edk2 deliberately deadloops
+  # with Secure Boot + writable pflash + no SMM (QemuFlash.c), so neither Secure
+  # Boot nor the QEMU-based Microsoft-key enrollment is valid for this variant.
+  systemManagementModeRequired = false;
+  secureBoot = false;
+  msVarsTemplate = false;
+}).overrideAttrs (old: {
+  # edk2.mkDerivation inherits edk2.src, not edk2's patches/postPatch.
+  # Patch the actual firmware derivation, preserving nixpkgs' own patches.
+  patches = (old.patches or [ ]) ++ intelGopPatches;
+  postPatch = (old.postPatch or "") + ''
+    cp ${./IntelGopDriver.efi} OvmfPkg/IntelGop/IntelGopDriver.efi
+    cp ${./Vbt.bin} OvmfPkg/Vbt/Vbt.bin
+  '';
 })
