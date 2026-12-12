@@ -44,7 +44,12 @@ in
         });
         # external-libs.patch drops upstream's `autoreconf -fi` on bundled RE-flex,
         # whose shipped aclocal.m4 targets automake 1.18 while nixpkgs ships 1.19.
+        # xxhash 0.8.4 moved its CMakeLists from cmake_unofficial/ to build/cmake/.
         dragonflydb = prev.dragonflydb.overrideAttrs (old: {
+          postPatch = (old.postPatch or "") + ''
+            substituteInPlace helio/cmake/third_party.cmake \
+              --replace-fail 'SOURCE_SUBDIR cmake_unofficial' 'SOURCE_SUBDIR build/cmake'
+          '';
           preConfigure = old.preConfigure + "\n(cd build/deps-nixpkgs/reflex && autoreconf -fi)\n";
         });
         # krdp: nixpkgs missing plasma-wayland-protocols → WITH_PLASMA_SESSION not built
@@ -67,10 +72,6 @@ in
             });
           }
         );
-        # cockroachdb/swiss in otelcol-contrib 0.155.0 uses runtime linknames removed in Go 1.27.
-        opentelemetry-collector-releases = prev.opentelemetry-collector-releases.override {
-          buildGoModule = final.buildGo126Module;
-        };
         # nixpkgs-unstable still ships 0.41.1; bump to 0.45.0+ for Firefox WebDriver BiDi & attach.
         agent-browser = final.kyaru.agent-browser;
         gemini-api-cli = final.kyaru.gemini-api-cli;
