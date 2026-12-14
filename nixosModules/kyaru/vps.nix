@@ -44,6 +44,13 @@ in
 
       nix.settings.auto-optimise-store = mkDefault true;
 
+      # Keep small VPS root partitions from filling up with superseded oci-container images and old journals
+      services.journald.settings.Journal.SystemMaxUse = mkDefault "500M";
+      virtualisation.podman.autoPrune = {
+        enable = mkDefault true;
+        flags = mkDefault [ "--all" ];
+      };
+
       # Telegraf
       services.telegraf.enable = mkDefault false;
 
