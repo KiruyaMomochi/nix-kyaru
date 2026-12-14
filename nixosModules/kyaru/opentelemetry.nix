@@ -226,6 +226,7 @@ in
           };
           resourcedetection = {
             detectors = [ "system" ];
+            override = false;
             system = {
               hostname_sources = [ "os" ];
             };
