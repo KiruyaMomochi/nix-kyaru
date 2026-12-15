@@ -428,6 +428,16 @@
         };
       };
 
+  xdg.dataFile."fcitx5/rime/double_pinyin_flypy.custom.yaml".source =
+    (pkgs.formats.yaml { }).generate "double_pinyin_flypy.custom.yaml" {
+      patch."engine/filters/+" = [ "tsuzuri_filter" ];
+    };
+
+  xdg.dataFile."fcitx5/rime/bopomofo_tw.custom.yaml".source =
+    (pkgs.formats.yaml { }).generate "bopomofo_tw.custom.yaml" {
+      patch."engine/filters/+" = [ "tsuzuri_filter" ];
+    };
+
   services.vscode-server.enable = true;
 
   # User directories
