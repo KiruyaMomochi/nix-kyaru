@@ -81,6 +81,12 @@ class InjectedTranslation : public Translation {
     SkipDuplicates();
 
     if (!injected_emitted_ && injected_) {
+      if (current_upstream_ && injected_->preedit().empty() &&
+          !current_upstream_->preedit().empty()) {
+        if (auto simple = As<SimpleCandidate>(injected_)) {
+          simple->set_preedit(current_upstream_->preedit());
+        }
+      }
       if (emitted_count_ >= target_slot_ || !current_upstream_) {
         showing_injected_ = true;
         set_exhausted(false);
