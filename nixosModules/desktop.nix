@@ -264,8 +264,8 @@ in
         ];
 
         # SDDM's Wayland greeter runs its own KWin as the sddm user without an
-        # input method by default; attach the same fcitx5 launcher so password
-        # entry works before the first login too.
+        # input method by default; spawn fcitx5 directly (not the launcher
+        # wrapper) so password entry works and KWin restarts it on CrashExit.
         services.displayManager.sddm.wayland.compositorCommand =
           mkIf (config.services.displayManager.sddm.enable && config.services.displayManager.sddm.wayland.compositor == "kwin")
             (mkForce (concatStringsSep " " [
@@ -275,7 +275,7 @@ in
               "--no-lockscreen"
               "--locale1"
               "--inputmethod"
-              "${config.i18n.inputMethod.package}/libexec/fcitx5-wayland-launcher"
+              "${config.i18n.inputMethod.package}/bin/fcitx5"
             ]));
       })
     ]);

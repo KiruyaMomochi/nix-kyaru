@@ -24,6 +24,18 @@ in
         run env XDG_DATA_DIRS="$dataDirs" ${pkgs.kdePackages.kservice}/bin/kbuildsycoca6 >/dev/null 2>&1 || true
       fi
     '';
+    # On Plasma Wayland KWin spawns fcitx5 directly via [Wayland] InputMethod=
+    # org.fcitx.Fcitx5.desktop so QProcess::CrashExit auto-restarts it with a
+    # fresh WAYLAND_SOCKET. Suppress the duplicate XDG autostart entry in KDE
+    # sessions so it cannot race KWin for the org.fcitx.Fcitx5 D-Bus name.
+    xdg.configFile."autostart/org.fcitx.Fcitx5.desktop".text = ''
+      [Desktop Entry]
+      Type=Application
+      Name=Fcitx 5
+      Exec=fcitx5
+      NotShowIn=KDE;
+    '';
+
     # https://wiki.nixos.org/w/index.php?title=KDE
     home.packages = (with pkgs; [
       krita
