@@ -496,7 +496,7 @@ public:
                 fcitx::InputContext *ic) override;
     bool available() override;
     void suspend() override {}
-    void resume() override { refresh(); }
+    void resume() override { scheduleRefresh(); }
     bool isVirtualKeyboardVisible() const override;
     // KWin decides when the panel is seen; these only undo the hide key.
     void showVirtualKeyboard() override;
@@ -518,6 +518,7 @@ public:
     void switchInputMethod(int index);
     void activateMenuItem(int index);
     void refresh();
+    void scheduleRefresh();
     bool panelAllowed() const {
         return greeter_ || screenLocked_ || lockScreenField_ || tabletMode_ ||
                !kwinManaged_;
@@ -569,8 +570,9 @@ private:
     // word in it: through the whole list when it allows, else the page.
     std::shared_ptr<fcitx::CandidateList> candidateList_;
     bool bulk_ = false;
-    // Menu entries past fcitx's own are hotaru's.
-    std::vector<fcitx::Action *> menuActions_;
+    // Names of fcitx's own menu entries (looked up live on activation so we
+    // never keep raw Action pointers across teardown).
+    std::vector<std::string> menuActionNames_;
     std::unordered_map<wl_display *, std::unique_ptr<Connection>>
         connections_;
     std::unique_ptr<fcitx::HandlerTableEntry<fcitx::WaylandConnectionCreated>>
@@ -1419,7 +1421,7 @@ Addon::Addon(fcitx::Instance *instance) : instance_(instance) {
                       fcitx::EventType::InputContextCapabilityChanged}) {
         events_.push_back(instance_->watchEvent(
             type, fcitx::EventWatcherPhase::PostInputMethod,
-            [this](fcitx::Event &) { refresh(); }));
+            [this](fcitx::Event &) { scheduleRefresh(); }));
     }
     // A key from a real keyboard hands things back to classicui, as fcitx's
     // own D-Bus virtual keyboard does.
@@ -1601,18 +1603,27 @@ void Addon::showVirtualKeyboard() {
     }
 }
 
+void Addon::scheduleRefresh() {
+    if (panelCheck_) {
+        return;
+    }
+    // Defer until the current event-loop turn finishes: Action::~Action()
+    // posts InputContextUpdateUI from StatusArea's ObjectDestroyed slot
+    // before Menu's slot detaches the half-destroyed Action*, so reading
+    // menu->actions() synchronously hits a pure virtual shortText().
+    panelCheck_ = instance_->eventLoop().addDeferEvent(
+        [this](fcitx::EventSource *) {
+            panelCheck_.reset();
+            refresh();
+            return true;
+        });
+}
+
 void Addon::update(fcitx::UserInterfaceComponent component,
                    fcitx::InputContext *) {
-    if (component == fcitx::UserInterfaceComponent::InputPanel &&
-        !panelCheck_) {
-        // Once per turn of the event loop, as with drawing: reading the
-        // whole candidate list on every press and release adds up.
-        panelCheck_ = instance_->eventLoop().addDeferEvent(
-            [this](fcitx::EventSource *) {
-                refresh();
-                panelCheck_.reset();
-                return true;
-            });
+    if (component == fcitx::UserInterfaceComponent::InputPanel ||
+        component == fcitx::UserInterfaceComponent::StatusArea) {
+        scheduleRefresh();
     }
 }
 
@@ -1762,9 +1773,11 @@ void Addon::refresh() {
                               termApps.count(prog) > 0;
         state.terminal = termOverride_ >= 0 ? (termOverride_ != 0) : autoTerm;
 
-        menuActions_ = menuActions(ic);
+        const auto actions = menuActions(ic);
+        menuActionNames_.clear();
         extraMenu_.clear();
-        for (auto *action : menuActions_) {
+        for (auto *action : actions) {
+            menuActionNames_.push_back(action->name());
             state.menu.push_back(
                 {action->shortText(ic),
                  action->isCheckable() && action->isChecked(ic)});
@@ -1939,7 +1952,7 @@ void Addon::switchInputMethod(int index) {
             break;
         }
     }
-    refresh();
+    scheduleRefresh();
 }
 
 void Addon::toggleLanguage() {
@@ -1982,23 +1995,29 @@ void Addon::activateMenuItem(int index) {
     if (!ic || index < 0) {
         return;
     }
-    if (size_t(index) < menuActions_.size()) {
-        menuActions_[index]->activate(ic);
-        refresh();
+    if (size_t(index) < menuActionNames_.size()) {
+        const auto &target = menuActionNames_[index];
+        for (auto *action : menuActions(ic)) {
+            if (action->name() == target) {
+                action->activate(ic);
+                break;
+            }
+        }
+        scheduleRefresh();
         return;
     }
-    const size_t extraIdx = size_t(index) - menuActions_.size();
+    const size_t extraIdx = size_t(index) - menuActionNames_.size();
     if (extraIdx >= extraMenu_.size()) {
         return;
     }
     switch (extraMenu_[extraIdx]) {
     case ExtraItem::Hints:
         hints_ = !hints_;
-        refresh();
+        scheduleRefresh();
         break;
     case ExtraItem::Terminal:
         termOverride_ = state_.terminal ? 0 : 1;
-        refresh();
+        scheduleRefresh();
         break;
     case ExtraItem::Emoji:
     case ExtraItem::Kaomoji: {
