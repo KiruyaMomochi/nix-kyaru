@@ -157,11 +157,11 @@
         "uv2nix": "uv2nix"
       },
       "locked": {
-        "lastModified": 1797506476,
-        "narHash": "sha256-pYc5oZnmscoRmKB+d/j5mvSGk+f4dtPi9sJ2w0P7rlg=",
+        "lastModified": 1797652370,
+        "narHash": "sha256-v/a6GwV/v1YVyJOI5HQUFWYvHqPwfY25OtT20oGkJTE=",
         "owner": "KiruyaMomochi",
         "repo": "hermes-agent",
-        "rev": "229e5abee775c07d84a4909afe356c85c103039e",
+        "rev": "a4c310fe0d37706fd89bb166ee6475f186518b6e",
         "type": "github"
       },
       "original": {
