@@ -74,9 +74,16 @@ in
             inherit (finalAttrs) pname version src sourceRoot;
             hash = "sha256-WxUq129z7qaVqETCmXxr/ZJbBCwhNDJ/6/o8V17QFyg=";
           };
-          postPatch = old.postPatch + ''
-            substituteInPlace src/native/cdp/obscura.rs \
-              --replace-quiet '"which"' '"${prev.lib.getExe final.which}"'
+          postPatch = ''
+            substituteInPlace src/doctor/helpers.rs src/install.rs \
+              src/native/cdp/chrome.rs src/native/cdp/lightpanda.rs \
+              src/native/cdp/obscura.rs src/native/webdriver/driver.rs \
+              --replace-fail '"which"' '"${prev.lib.getExe final.which}"'
+
+            substituteInPlace src/admission.rs src/native/browser.rs \
+              --replace-fail '"/bin/sleep"' '"${prev.lib.getExe' final.coreutils "sleep"}"'
+            substituteInPlace src/native/e2e_tests.rs \
+              --replace-fail '"/bin/false"' '"${prev.lib.getExe' final.coreutils "false"}"'
           '';
           checkFlags = (old.checkFlags or [ ]) ++ prev.lib.optionals (prev.stdenv.hostPlatform.isLinux && prev.stdenv.hostPlatform.isAarch64) [
             "--skip=install_rejects_an_invalid_explicit_ca_before_network_or_daemon"
