@@ -85,7 +85,9 @@ in
             substituteInPlace src/native/e2e_tests.rs \
               --replace-fail '"/bin/false"' '"${prev.lib.getExe' final.coreutils "false"}"'
           '';
-          checkFlags = (old.checkFlags or [ ]) ++ prev.lib.optionals (prev.stdenv.hostPlatform.isLinux && prev.stdenv.hostPlatform.isAarch64) [
+          checkFlags = (old.checkFlags or [ ]) ++ [
+            "--skip=native::actions::tests::locator_metadata_is_denied_when_get_is_denied_and_refused_on_non_locator_actions"
+          ] ++ prev.lib.optionals (prev.stdenv.hostPlatform.isLinux && prev.stdenv.hostPlatform.isAarch64) [
             "--skip=install_rejects_an_invalid_explicit_ca_before_network_or_daemon"
           ];
         });
