@@ -19,11 +19,8 @@ in
             ./patches/slirp4netns.patch
           ];
         });
-        d2 = prev.d2.overrideAttrs (old: {
-          patches = (old.patches or [ ]) ++ [
-            ./patches/d2-ascii-cjk-scale.patch
-          ];
-        });
+        # d2 0.12.0 refactored d2renderers/d2ascii into internal/ packages with
+        # native rivo/uniseg Caption.DisplayWidth support, superseding d2-ascii-cjk-scale.patch.
         nushell = prev.nushell.overrideAttrs (old: {
           # reedline's Up/Down navigation defaults to PrefixSearch; switch to
           # SubstringSearch for fish-style mid-command history matching.
@@ -37,7 +34,12 @@ in
         });
         # external-libs.patch drops upstream's `autoreconf -fi` on bundled RE-flex,
         # whose shipped aclocal.m4 targets automake 1.18 while nixpkgs ships 1.19.
+        # xxhash 0.8.4 moved its CMakeLists from cmake_unofficial/ to build/cmake/.
         dragonflydb = prev.dragonflydb.overrideAttrs (old: {
+          postPatch = (old.postPatch or "") + ''
+            substituteInPlace helio/cmake/third_party.cmake \
+              --replace-fail 'SOURCE_SUBDIR cmake_unofficial' 'SOURCE_SUBDIR build/cmake'
+          '';
           preConfigure = old.preConfigure + "\n(cd build/deps-nixpkgs/reflex && autoreconf -fi)\n";
         });
         # krdp: nixpkgs missing plasma-wayland-protocols → WITH_PLASMA_SESSION not built
