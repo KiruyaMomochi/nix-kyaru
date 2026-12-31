@@ -16,7 +16,6 @@ in
     homeModules = loadTree { src = ../homeModules; };
     lib = library // { inherit loadTree; };
     templates = import ../templates;
-    patches = import ../patches.nix;
   };
   perSystem = { pkgs, ... }: {
     formatter = pkgs.nixpkgs-fmt;

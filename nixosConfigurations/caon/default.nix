@@ -174,7 +174,6 @@
   virtualisation.docker.enable = true;
   virtualisation.podman.enable = true;
   virtualisation.containers.enable = true;
-  programs.singularity.enable = true;
   programs.fuse.userAllowOther = true;
 
   # extraRules

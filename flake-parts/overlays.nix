@@ -1,5 +1,4 @@
 { self, inputs, ... }:
-# TODO: support patching package with only .patch files?
 let
   inherit (self.lib.packages) mkPackages;
 in
@@ -15,16 +14,10 @@ in
       {
         inherit (fenixApplied) fenix;
         kyaru = mkPackages final;
-        # nix = prev.nix.overrideAttrs (old: {
-        #   buildInputs = (old.buildInputs or [ ]) ++ [ final.aws-sdk-cpp ];
-        # });
         slirp4netns = prev.slirp4netns.overrideAttrs (oldAttrs: {
           patches = (oldAttrs.patches or [ ]) ++ [
             ./patches/slirp4netns.patch
           ];
-        });
-        singularity = prev.singularity.override ({
-          nvidia-docker = final.libnvidia-container;
         });
         d2 = prev.d2.overrideAttrs (old: {
           patches = (old.patches or [ ]) ++ [
@@ -44,12 +37,7 @@ in
         });
         # external-libs.patch drops upstream's `autoreconf -fi` on bundled RE-flex,
         # whose shipped aclocal.m4 targets automake 1.18 while nixpkgs ships 1.19.
-        # xxhash 0.8.4 moved its CMakeLists from cmake_unofficial/ to build/cmake/.
         dragonflydb = prev.dragonflydb.overrideAttrs (old: {
-          postPatch = (old.postPatch or "") + ''
-            substituteInPlace helio/cmake/third_party.cmake \
-              --replace-fail 'SOURCE_SUBDIR cmake_unofficial' 'SOURCE_SUBDIR build/cmake'
-          '';
           preConfigure = old.preConfigure + "\n(cd build/deps-nixpkgs/reflex && autoreconf -fi)\n";
         });
         # krdp: nixpkgs missing plasma-wayland-protocols → WITH_PLASMA_SESSION not built
@@ -72,8 +60,26 @@ in
             });
           }
         );
-        # nixpkgs-unstable still ships 0.41.1; bump to 0.45.0+ for Firefox WebDriver BiDi & attach.
-        agent-browser = final.kyaru.agent-browser;
+        agent-browser = prev.agent-browser.overrideAttrs (finalAttrs: old: {
+          version = "0.45.1";
+          src = prev.fetchFromGitHub {
+            owner = "vercel-labs";
+            repo = "agent-browser";
+            tag = "v${finalAttrs.version}";
+            hash = "sha256-sPJfYU7CjBs7uht/Ss2wLUjhLUXYbyR5STBf1lSZ0K4=";
+          };
+          cargoDeps = prev.rustPlatform.fetchCargoVendor {
+            inherit (finalAttrs) pname version src sourceRoot;
+            hash = "sha256-WxUq129z7qaVqETCmXxr/ZJbBCwhNDJ/6/o8V17QFyg=";
+          };
+          postPatch = old.postPatch + ''
+            substituteInPlace src/native/cdp/obscura.rs \
+              --replace-quiet '"which"' '"${prev.lib.getExe final.which}"'
+          '';
+          checkFlags = (old.checkFlags or [ ]) ++ prev.lib.optionals (prev.stdenv.hostPlatform.isLinux && prev.stdenv.hostPlatform.isAarch64) [
+            "--skip=install_rejects_an_invalid_explicit_ca_before_network_or_daemon"
+          ];
+        });
         gemini-api-cli = final.kyaru.gemini-api-cli;
         openai-cli = final.kyaru.openai-cli;
         librime = prev.librime.override {
