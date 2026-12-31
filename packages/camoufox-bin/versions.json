@@ -1,13 +1,13 @@
 {
-  "release": "v159.0-beta.43",
+  "release": "v159.0-beta.54",
   "sources": {
     "x86_64-linux": {
-      "version": "159.0-beta.43",
-      "hash": "sha256-os+7GqJLHRXlnVVzhxTg3CMQ8iocM1sX69F9xApA72A="
+      "version": "159.0-beta.54",
+      "hash": "sha256-zgzW+Vs/u7XN1aPygUj3B5JDDEnFx6yEM9JovViv/Fs="
     },
     "aarch64-linux": {
-      "version": "159.0-beta.43",
-      "hash": "sha256-/N0jmZipK6QWeSgOCcRK8nPEiGIrHgDA1yxUmqInHyI="
+      "version": "159.0-beta.54",
+      "hash": "sha256-oO1d4CiQXC8/0V6v/rJ9vMGq3+Nx6kKhFlcMdJU3kgg="
     }
   }
 }

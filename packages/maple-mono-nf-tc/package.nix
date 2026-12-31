@@ -6,11 +6,11 @@
 }:
 stdenvNoCC.mkDerivation rec {
   pname = "MapleMono-NF-TC";
-  version = "8.0-beta.4";
+  version = "8.0";
 
   src = fetchurl {
     url = "https://github.com/subframe7536/maple-font/releases/download/v${version}/${pname}.zip";
-    hash = "sha256-k8fmfW9Y87lzuduFxOAHToysVyG66ajcsWqUCjLATmA=";
+    hash = "sha256-HQCt/iaK5v9pR2fu7KQBryvBxrQQL6naymzT4ssFzC0=";
   };
 
   sourceRoot = ".";

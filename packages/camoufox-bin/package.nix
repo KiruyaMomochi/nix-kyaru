@@ -44,7 +44,7 @@ let
         version = "0";
         hash = lib.fakeHash;
       };
-  asset = "camoufox-${source.version}-lin.${archTokens.${system} or "unknown"}.zip";
+  asset = "camoucat-${source.version}-lin.${archTokens.${system} or "unknown"}.zip";
 
   libDir = "lib/camoufox-bin-${displayVersion}";
 in
@@ -108,7 +108,14 @@ stdenv.mkDerivation {
         "<dir>$out/${libDir}/fonts</dir>"
 
     mkdir -p "$out/bin"
-    ln -s "$out/${libDir}/camoufox" "$out/bin/camoufox"
+    exe="camoucat"
+    if [ ! -e "$out/${libDir}/$exe" ]; then
+      exe="camoufox"
+    fi
+    ln -s "$out/${libDir}/$exe" "$out/bin/camoufox"
+    if [ "$exe" != "camoufox" ]; then
+      ln -s "$out/${libDir}/$exe" "$out/bin/$exe"
+    fi
 
     for asset in application.ini addons fontconfig fonts; do
       ln -s "$out/${libDir}/$asset" "$out/bin/$asset"

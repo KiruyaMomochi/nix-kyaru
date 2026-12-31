@@ -5,11 +5,11 @@
 }:
 stdenv.mkDerivation rec {
   pname = "greptimedb";
-  version = "1.3.2";
+  version = "1.3.3";
 
   src = fetchurl {
     url = "https://github.com/GreptimeTeam/greptimedb/releases/download/v${version}/greptime-linux-amd64-v${version}.tar.gz";
-    hash = "sha256-xgFmUa768HrOdei6p9vunpWISBCaur/roabg47eCiS4=";
+    hash = "sha256-zwK/ymikvgN6USGooxDKt4KmgwdzTlfukU+SCtcnMJk=";
   };
 
   nativeBuildInputs = [ autoPatchelfHook ];

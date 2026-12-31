@@ -386,7 +386,7 @@ def update_greptimedb(gh: GitHubClient, env: dict[str, str]) -> bool:
     txt = replace_once(txt, r'version = "[^"]+";', f'version = "{target_ver}";', "greptimedb version")
     txt = replace_once(
         txt,
-        r'(src = fetchFromGitHub \{[^}]*hash = )"[^"]+";',
+        r'(src = fetchFromGitHub \{[\s\S]*?hash = )"[^"]+";',
         rf'\1"{src_hash}";',
         "greptimedb src.hash",
     )
@@ -457,7 +457,7 @@ def update_shadowquic(gh: GitHubClient, env: dict[str, str]) -> bool:
         env=env,
     )
     txt = replace_once(txt, r'version = "[^"]+";', f'version = "{target_ver}";', "shadowquic version")
-    txt = replace_once(txt, r'(src = fetchFromGitHub \{[^}]*hash = )"[^"]+";', rf'\1"{src_hash}";', "shadowquic src.hash")
+    txt = replace_once(txt, r'(src = fetchFromGitHub \{[\s\S]*?hash = )"[^"]+";', rf'\1"{src_hash}";', "shadowquic src.hash")
     txt = replace_once(txt, r'cargoHash = (?:"[^"]+"|lib\.fakeHash);', "cargoHash = lib.fakeHash;", "shadowquic cargoHash fake")
     p.write_text(txt)
 
@@ -513,7 +513,7 @@ def update_greptimedb_grafana(gh: GitHubClient, env: dict[str, str]) -> bool:
         env=env,
     )
     txt = replace_once(txt, r'version = "[^"]+";', f'version = "{target_ver}";', "grafana version")
-    txt = replace_once(txt, r'(src = fetchFromGitHub \{[^}]*hash = )"[^"]+";', rf'\1"{src_hash}";', "grafana src.hash")
+    txt = replace_once(txt, r'(src = fetchFromGitHub \{[\s\S]*?hash = )"[^"]+";', rf'\1"{src_hash}";', "grafana src.hash")
     txt = replace_once(
         txt,
         r'(yarnOfflineCache = fetchYarnDeps \{[^}]*hash = )(?:"[^"]+"|lib\.fakeHash);',

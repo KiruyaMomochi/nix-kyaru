@@ -103,6 +103,7 @@ jobs:
     name: Build (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}
     needs: [check, build-packages]
+    if: ${{ !cancelled() && needs.check.result == 'success' && (needs.build-packages.result == 'success' || needs.build-packages.result == 'failure') }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.check.outputs.main) }}
@@ -132,6 +133,7 @@ jobs:
     name: Build (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}
     needs: [check, build-packages, build-kernels]
+    if: ${{ !cancelled() && needs.check.result == 'success' && needs.build-kernels.result == 'success' && (needs.build-packages.result == 'success' || needs.build-packages.result == 'failure') }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.check.outputs.after_kernels) }}

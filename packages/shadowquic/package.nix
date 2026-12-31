@@ -6,16 +6,16 @@
 
 rustPlatform.buildRustPackage (finalAttrs: {
   pname = "shadowquic";
-  version = "0.4.15";
+  version = "0.5.2";
 
   src = fetchFromGitHub {
     owner = "spongebob888";
     repo = "shadowquic";
     tag = "v${finalAttrs.version}";
-    hash = "sha256-EDzfJ0MNmAODG6fqRAHayLxRpHvF0lM/hvZhC0+hsYs=";
+    hash = "sha256-C5slzsKzL3yIRrl6z0M1vtdLBaBvnUeDrY0YBVSnYps=";
   };
 
-  cargoHash = "sha256-LtJKLjoMmxZYWQzKVR9Ulfr2t9Pe4xNAm+CQqmItfGo=";
+  cargoHash = "sha256-p8GKdFuAlN88GNAi9+i0FD7lDM5xXNkDvGzMTqm4C6A=";
 
   buildInputs = [ rust-jemalloc-sys ];
 

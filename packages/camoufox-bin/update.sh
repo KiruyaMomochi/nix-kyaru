@@ -25,8 +25,10 @@ if [ -z "$x86_asset" ] || [ -z "$arm_asset" ]; then
 fi
 
 x86_version="${x86_asset#camoufox-}"
+x86_version="${x86_version#camoucat-}"
 x86_version="${x86_version%-lin.x86_64.zip}"
 arm_version="${arm_asset#camoufox-}"
+arm_version="${arm_version#camoucat-}"
 arm_version="${arm_version%-lin.arm64.zip}"
 
 sri() {

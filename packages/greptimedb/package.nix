@@ -56,16 +56,16 @@ let
 in
 rustPlatform.buildRustPackage (finalAttrs: {
   pname = "greptimedb";
-  version = "1.3.2";
+  version = "1.3.3";
 
   src = fetchFromGitHub {
     owner = "GreptimeTeam";
     repo = "greptimedb";
     rev = "v${finalAttrs.version}";
-    hash = "sha256-ugszQP1xHO0BDZkr1uSc3nCI3oFwTlZPe+Wtyd5uicc=";
+    hash = "sha256-9+L4qAWruc5UOs8M+eG6NUcdjeaxmS62A7gTx9GV3Ls=";
   };
 
-  cargoHash = "sha256-1yFgcILIwECoCsx5lJHrfa5vnUeBjYKeZ86wYrPb140=";
+  cargoHash = "sha256-n7euGYQ6ldgwxq+TMHVi+w57gxSCShohkgoFc8QHrdI=";
 
   nativeBuildInputs = [
     pkg-config

@@ -6,13 +6,13 @@
 }:
 buildGoModule rec {
   pname = "gemini-api-cli";
-  version = "0.7.0";
+  version = "0.8.0";
 
   src = fetchFromGitHub {
     owner = "google-gemini";
     repo = "gemini-api-cli";
     tag = "v${version}";
-    hash = "sha256-Eg4GTrRR1uX1TIGCLMm+WB7MS1nWlMZMU8PIHKIHwPw=";
+    hash = "sha256-bI31K2gxsJvO0uA7fxgT+gGHrqMS2KiKRX5JZtXQSf8=";
   };
 
   vendorHash = "sha256-3KlbZ+9OCH6rY4sMj6BEc4knA7BnhN7erET6Owy8GqM=";

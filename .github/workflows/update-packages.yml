@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       package:
-        description: "Specific package to update (caddy-naive, shadowquic, lmod, greptimedb-bin, greptimedb-grafana-datasource; leave empty for routine set)"
+        description: "Specific package to update (caddy-naive, shadowquic, greptimedb-bin, greptimedb-grafana-datasource; leave empty for routine set)"
         required: false
         type: string
 
@@ -62,7 +62,7 @@ jobs:
           if [ -n "${{ inputs.package }}" ]; then
             run_update "${{ inputs.package }}"
           else
-            for pkg in caddy-naive shadowquic lmod greptimedb-bin; do
+            for pkg in caddy-naive shadowquic greptimedb-bin; do
               run_update "$pkg"
             done
           fi
